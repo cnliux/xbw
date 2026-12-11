@@ -80,19 +80,23 @@ jobs:
             echo "no signing secrets, release falls back to debug signature"
           fi
 
-# 版本号：语义化 major.minor.patch，首个正式版 v0.0.1，之后每次 patch+1。
-      # 从"上一个 Release tag"推导而不是提交回仓库，所以不需要 CI 有写权限，
-      # 也不会出现"bump 提交又触发新一轮构建"的死循环。
+      # 版本号：语义化 major.minor.patch，从"上一个 Release tag"推导并 +1，
+      # 而不是提交回仓库，所以不会出现"bump 提交又触发新一轮构建"的死循环。
+      # 仓库 Release 被清空时用 BASE_VERSION 兜底：第一个构建就是 v0.0.17，
+      # 之后 latest 存在就照常递增（0.0.17 -> 0.0.18 ...）。
       - name: Resolve version
         id: ver
+        env:
+          BASE_VERSION: "0.0.17"
         run: |
           LATEST=$(curl -fsSL -H 'Accept: application/vnd.github+json' \
                     -H "Authorization: Bearer ${{ github.token }}" \
                     "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
                     | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/' || true)
           if [[ -z "$LATEST" ]]; then
-            echo "cannot resolve latest release tag from GitHub API; aborting to avoid publishing a downgraded version"
-            exit 1
+            echo "no release on this repo; seeding baseline v$BASE_VERSION"
+            echo "version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [[ "$LATEST" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
