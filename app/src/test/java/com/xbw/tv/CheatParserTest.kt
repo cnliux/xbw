@@ -93,11 +93,17 @@ class CheatParserTest {
     }
 
     @Test
-    fun parse_rejectsOverflowingAddress() {
-        // 0xFFFF 起写 2 字节 → 越过 64K 地址空间，整段丢弃
-        assertEquals(0, CheatParser.parse("FFFF-02-1122\$越界").size)
-        // 正好写到 0xFFFF 是合法的
-        assertEquals(1, CheatParser.parse("FFFE-02-1122\$压线").size)
+    fun parse_rejectsUnmappedAddress() {
+        // 核心只在 0x0000-0x1FFF（RAM 镜像）与 0x6000-0x7FFF（卡带 WRAM）装了
+        // 读写处理器：ROM/扩展区地址写进去永远不会生效，直接丢弃
+        assertEquals(0, CheatParser.parse("FFFF-02-1122\$ROM 区").size)
+        assertEquals(0, CheatParser.parse("4020-01-11\$扩展区").size)
+        // 跨过 0x1FFF 边界 → 后半段没有处理器，整段丢
+        assertEquals(0, CheatParser.parse("1FFF-02-1122\$跨页").size)
+        assertEquals(1, CheatParser.parse("1FFE-02-1122\$压线").size)
+        // 卡带 WRAM 段合法
+        assertEquals(1, CheatParser.parse("6000-02-1122\$SRAM").size)
+        assertEquals(0, CheatParser.parse("7FFF-02-1122\$SRAM 跨页").size)
     }
 
     @Test

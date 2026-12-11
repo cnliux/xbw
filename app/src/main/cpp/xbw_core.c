@@ -634,6 +634,7 @@ static void *emu_thread(void *arg) {
         if (ATOMIC_LOAD(g_reset_request)) {
             ATOMIC_STORE(g_reset_request, 0);
             if (core.reset) core.reset();   /* 不能在 video_refresh 回调里重入核心 */
+            g_cheat_dirty = 1;              /* 重置会重建 RAM 读处理器，金手指需整表重放 */
         }
         if (ATOMIC_LOAD(g_paused)) {
             struct timespec s = {0, 20 * 1000 * 1000};
