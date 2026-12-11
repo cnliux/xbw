@@ -6,6 +6,7 @@ import android.hardware.input.InputManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -88,6 +89,9 @@ class NativeGameActivity : AppCompatActivity() {
 
         /** 长按 START 的 repeat 计数阈值（START 是游戏键，不能单击就当菜单） */
         private const val START_LONG_PRESS_REPEAT = 8
+
+        /** 因 HOME/电源离开后，多久之内回来算"他想开菜单"（自动展开工具条） */
+        private const val HOME_RETURN_WINDOW_MS = 6000L
 
         /** GameButton → libretro JOYPAD 位（键名以 retro.h 1.10 为准） */
         private val RETRO_BIT: Map<GameButton, Int> = mapOf(
@@ -190,6 +194,9 @@ class NativeGameActivity : AppCompatActivity() {
 
     /** 菜单键长按判定：短按下发游戏，长按呼出工具条 */
     private var menuLongPressConsumed = false
+
+    /** 上一次"因 HOME/电源离开"的时刻；回来时用它判断是否自动展开工具条 */
+    private var homeKeyLeaveAt = 0L
     private val menuLongPressAction = Runnable {
         menuLongPressConsumed = true
         showToolbar()
@@ -1211,6 +1218,27 @@ class NativeGameActivity : AppCompatActivity() {
             paused = false
             core.setPaused(false)
             binding.btnPause.text = getString(R.string.game_pause)
+        }
+        // 菜单键设成了 HOME/电源这类"系统先截走"的键 → 那一按永远到不了本 App。
+        // 兜底：刚因为它离开、又马上回来（多半就是想开菜单），直接把工具条摆出来。
+        if (homeKeyLeaveAt > 0 && core.running && !loadFailed &&
+            SystemClock.uptimeMillis() - homeKeyLeaveAt <= HOME_RETURN_WINDOW_MS &&
+            !toolbarVisible && !cheatPanelVisible
+        ) {
+            showToolbar()
+            Nav.toast(this, getString(R.string.hotkey_home_returned))
+        }
+        homeKeyLeaveAt = 0
+    }
+
+    /** HOME/电源由 WindowManager 先拦截，App 收不到；只有"离开后回来"能间接感知 */
+    private fun isUnreachableHotkey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_HOME || keyCode == KeyEvent.KEYCODE_POWER
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isUnreachableHotkey(KeySettings.menuHotkey)) {
+            homeKeyLeaveAt = SystemClock.uptimeMillis()
         }
     }
 

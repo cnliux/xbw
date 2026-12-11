@@ -26,6 +26,17 @@ object MotionKeyBridge {
     fun isIgnorableSystemKey(keyCode: Int): Boolean = keyCode in SYSTEM_KEYS
 
     /**
+     * 菜单热键捕获：**任意按键都能绑**（音量键、HOME、手柄 MODE 都行），
+     * 只拒绝 KEYCODE_UNKNOWN（既无键码也无扫描码，存下去没有意义）。
+     *
+     * 备注：HOME / 电源这类系统键由 WindowManager 先拦截，App 可能收不到，
+     * 于是"按下去没反应"。这里不做黑名单——绑得上就绑得上，
+     * 真正收不到的键由游戏页自己的兜底处理（见 NativeGameActivity.onUserLeaveHint）。
+     */
+    fun canBindAsHotkey(keyCode: Int): Boolean =
+        keyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode != 0
+
+    /**
      * 处理摇杆/十字轴/鼠标。有方向变化时回调 (keyCode, down)，返回是否消费。
      *
      * 兼容面尽量宽：
