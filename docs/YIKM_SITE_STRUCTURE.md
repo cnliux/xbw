@@ -212,9 +212,59 @@ libretro 核心只认 `AAAA:VV` 形式（FCEUmm 的 `retro_cheat_set` 以 `+,;._
 每段必须恰好 7 字符），所以多字节码要展开成 `00B3:9A,00B4:9A,…` 用逗号连接后
 整串喂一次 `retro_cheat_set`。解析与单测见 `CheatParser.kt` / `CheatParserTest.kt`。
 
-**平台限制（上游结论，勿再踩）**：街机 FBNeo 的 `retro_cheat_reset/set` 在
-`vendor/fbneo/src/burner/libretro/libretro.cpp` 是**空函数**，且上游目录不宜手改
-→ 金手指功能**只对 FC（fceumm）生效**，App 在非 FC 核心上直接提示「该平台暂不支持金手指」。
+**平台限制（2026-12 复核，结论有更新）**：
+1. 街机 FBNeo 的 `retro_cheat_reset/set` 在 `vendor/fbneo/src/burner/libretro/libretro.cpp`
+   是**空函数**，且上游目录不宜手改 → 街机走 cheat ini 转 core option（key 前缀
+   `fbneo-cheat-`），前端按序环切取值。
+2. 站点 `/cheat?id=` 的数据**只有 FC 有**：实测 FC 列表页 10 个样本 10 个有返回，
+   SFC / GBA / MD 各 8~10 个样本全部空响应（街机也空，走 ini）。所以非 FC 平台不再
+   发这个请求，面板改为查 GitHub 金手指库（见 2.8.1），库也没匹配到才只留手动输入。
+3. 其余四套核心（`fceumm` / `snes9x` / `mgba` / `genesis_plus_gx`）的
+   `retro_cheat_set` 都是**真实现**，手输码可用，但**各核认的格式不同**，
+   前端必须按平台校验（`data/net/CheatCodec.kt`，单测 `CheatCodecTest`）：
+
+| 核心 | 接受的码型 | vendor 依据 |
+|---|---|---|
+| fceumm | `AAAA:VV`（恰好 7 字符，多字节逗号分隔）；Game Genie 6/8 位（字符集 `APZLGITYEOXUKSVN`） | `libretro.c:3474` / `GGisvalid` |
+| snes9x | PAR `AAAAAA:VV`；Game Genie `AAAA-AAAA`（纯 16 进制） | `cheats2.cpp:409` `S9xTextToCheat` |
+| genesis_plus_gx | PAR `AAAAAA:VVVV`；Game Genie `AAAA-AAAA`（不含 I/O/Q/U） | `libretro.c:2293` `decode_cheat` |
+| mgba (GBA) | 只认 8+8 位十六进制（GameShark / AR v3）；CodeBreaker 8+4 会被 libretro 层切行丢掉 | `libretro.c:2178` + `gba/cheats.c` |
+
+**数据来源三层（`NativeGameActivity.loadCheats`）**：
+站点 `/cheat`（仅 FC）→ GitHub 金手指库（`data/net/CheatLibrary.kt`）→ 手动输入。
+站点有数据时优先站点（中文条目名，用户更好找）；站点为空才查库。
+
+### 2.8.1 GitHub 金手指库（libretro-database，2026-12 接入）
+
+站点只覆盖 FC，其余平台靠 `libretro-database` 的 `cht/` 目录补：
+
+```
+文件名清单  GET api.github.com/repos/libretro/libretro-database/git/trees/master
+            → 取 "cht" 的 sha → 取系统目录的 sha → 该目录全部 .cht 文件名
+码表文件    GET cdn.jsdelivr.net/gh/libretro/libretro-database@master/cht/<系统>/<名>.cht
+```
+
+- **jsDelivr 拒绝列整个仓库**（`Package size exceeded 50 MB`），但**单文件直链可用**，
+  所以清单必须走 GitHub tree API（3 次/平台，30 天磁盘缓存；匿名限流 60/h 够用）。
+- 系统目录：FC `Nintendo - Nintendo Entertainment System`、SFC
+  `Nintendo - Super Nintendo Entertainment System`、MD `Sega - Mega Drive - Genesis`。
+- **GBA 不接库**：485 个文件**全部**是 `(Code Breaker)` 8+4 格式，mgba 的 libretro
+  包装层按 17 字符切行、只认 8+8，接进来一条都不会生效 → 面板只给手动输入。
+- **匹配靠 ROM 文件名**（No-Intro 命名命中率最高），规范化 = 去扩展名 + 去 `(...)`/`[...]`
+  标签 + 去标点 + 小写，**精确相等**才算命中，不做模糊相似度（配错游戏比没有更糟）。
+  站点标题多为中文，基本匹配不上，只作兜底。
+- **同 base 名多份时的排序**（`variantPenalty`）：原版表 > `(USA/World/Europe)` >
+  `(Japan)` > 改版/码制变体（`(Rumbles)`、`(Rev 1)`、`(Action Replay)`、`(Game Genie)`）。
+  实测坑：不做这层排序，`Super Metroid (Japan, USA)` 会匹到 `Super Metroid (Rumbles)`
+  这张改版表。
+- **`.cht` 解析**：同一 `cheatN` 的码用 `+` 连接，必须**逐段** `retro_cheat_set`
+  （MD 的 GG 码跨格式拼接会整条失效）；**任一段校验不过就整条丢弃**——只生效一半的
+  "生命无限"比不生效更难排查。`cheatN_enable` 一律忽略（进面板默认关，用户自己开）。
+- 实测抽样（2026-12）：FC `Super Mario Bros. 3 (USA).cht` 707 条（597×8 位 GG、
+  81×`AAAA:VV`、20×6 位 GG）、SFC `Street Fighter II Turbo` 252 条（`AAAA-AAAA` + 8 位 raw）、
+  MD `Streets of Rage 2` 256 条（GG + `AAAAAA:VVVV`），全部落在上表的校验范围内。
+- 缓存：`filesDir/cheatlib/<平台>.idx`（清单）+ `<平台>/<hash>.cht`（码表，原子写，
+  避免半截文件被永久当成"0 条"）。整体查询 20 秒超时，超时降级为手动输入。
 
 **线程铁律**：`retro_cheat_set` 会替换核心的全局读处理器（FCEUmm: `FCEUI_AddCheat`），
 **只能从仿真线程调用**；UI 线程经 `RetroCore.setCheats()` 排队（`xbw_core.c` 的

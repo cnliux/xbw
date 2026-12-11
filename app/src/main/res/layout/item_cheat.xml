@@ -42,7 +42,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="12dp"
-        android:text="关闭"
+        android:text="@string/cheat_state_off"
         android:textColor="#66FFFFFF"
         android:textSize="14sp" />
 </LinearLayout>

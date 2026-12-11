@@ -117,4 +117,75 @@
     <string name="plugin_platform_sfc">SFC</string>
     <string name="plugin_platform_md">MD</string>
     <string name="video_play_error_fmt">视频播放失败：%1$s</string>
+
+    <!-- 游戏页 -->
+    <string name="game_pause">暂停</string>
+    <string name="game_resume">继续</string>
+    <string name="game_reset">重置</string>
+    <string name="game_save_state">即时存档</string>
+    <string name="game_load_state">即时读档</string>
+    <string name="game_cheat">金手指</string>
+    <string name="game_favorite">收藏</string>
+    <string name="game_favorited">已收藏</string>
+    <string name="game_exit">退出</string>
+    <string name="game_toolbar_hint">长按 SELECT 或按 MENU 呼出工具条</string>
+    <string name="game_meta_fmt">%1$s · %2$s</string>
+    <string name="game_loading_rom">正在准备 ROM…</string>
+    <string name="game_loading_core_fmt">正在启动 %1$s 核心…</string>
+    <string name="game_loading_core_cache_fmt">ROM 已就绪，正在启动 %1$s 核心…</string>
+    <string name="game_loading_download_fmt">正在下载 ROM… %1$d%%（%2$.1f/%3$.1f MB）</string>
+    <string name="game_loading_download_size_fmt">正在下载 ROM… %1$.1f MB</string>
+    <string name="game_load_failed_exit">%1$s\n按返回键退出</string>
+    <string name="game_core_missing_fmt">%1$s 暂无原生核心（可在设置里查看已支持平台）</string>
+    <string name="game_core_load_failed">核心加载失败</string>
+    <string name="game_core_not_running">核心未运行</string>
+    <string name="game_reset_done">已重置</string>
+    <string name="game_state_saved_fmt">已存档（%1$d KB）</string>
+    <string name="game_state_save_failed">存档失败（核心未运行或存储不可写）</string>
+    <string name="game_state_saved">已读档</string>
+    <string name="game_state_missing">没有即时存档</string>
+    <string name="game_state_load_failed">读档失败</string>
+    <string name="game_fav_added">已加入收藏</string>
+    <string name="game_fav_removed">已取消收藏</string>
+    <string name="game_exit_title">退出游戏</string>
+    <string name="game_exit_message_fmt">要退出《%1$s》吗？</string>
+    <string name="game_exit_confirm">退出</string>
+    <string name="game_exit_cancel">继续玩</string>
+
+    <!-- 金手指面板 -->
+    <string name="cheat_title_fmt">金手指 · %1$s</string>
+    <string name="cheat_subtitle_fmt">共 %1$d 条 · 已开启 %2$d 条</string>
+    <string name="cheat_subtitle_lib_fmt">GitHub 库 · 共 %1$d 条 · 已开启 %2$d 条</string>
+    <string name="cheat_empty">该游戏还没有站点金手指，可点「手动输入」添加 Game Genie 码</string>
+    <string name="cheat_empty_arcade">该游戏没有可用的金手指（未找到对应的 cheat ini）</string>
+    <!-- 站点 /cheat 只收录 FC：其他平台直接提示可手动输入，并说明该平台认的码型 -->
+    <string name="cheat_empty_fmt">站点与金手指库都没有该游戏，可点「手动输入」添加 %1$s 码</string>
+    <string name="cheat_empty_gba">GBA 金手指库为 CodeBreaker 格式（核心不支持），可点「手动输入」添加 8+8 位 GameShark/AR v3 码</string>
+    <string name="cheat_loading">正在加载金手指…</string>
+    <string name="cheat_lib_loading">站点没有，正在 GitHub 金手指库查找…</string>
+    <string name="cheat_fetch_failed">金手指获取失败</string>
+    <string name="cheat_unsupported">该平台暂不支持金手指</string>
+    <string name="cheat_add_manual">手动输入</string>
+    <string name="cheat_off_all">全部关闭</string>
+    <string name="cheat_none_enabled">当前没有开启的金手指</string>
+    <string name="cheat_all_off">已全部关闭</string>
+    <string name="cheat_state_on">开启</string>
+    <string name="cheat_state_off">关闭</string>
+    <string name="cheat_manual_title">手动添加金手指</string>
+    <string name="cheat_code_placeholder">点下方按键输入代码</string>
+    <string name="cheat_keyboard_letters">切换 A-Z</string>
+    <string name="cheat_keyboard_hex">切换 0-9</string>
+    <!-- 各平台实际能被核心识别的码型（见 CheatCodec 的 vendor 源码核对结论） -->
+    <string name="cheat_format_fc">Game Genie（6/8 位）或 AAAA:VV（如 00B3:9A）</string>
+    <string name="cheat_format_sfc">PAR（AAAAAA:VV）或 Game Genie（AAAA-AAAA）</string>
+    <string name="cheat_format_md">Game Genie（AAAA-AAAA）或 PAR（AAAAAA:VVVV）</string>
+    <string name="cheat_format_gba">GameShark / AR v3（8 位 + 8 位十六进制）</string>
+    <string name="cheat_manual_invalid_fmt">格式不正确，需要 %1$s</string>
+    <string name="cheat_manual_added">已添加并开启</string>
+    <string name="cheat_manual_deleted">已删除手动码</string>
+    <string name="cheat_manual_delete_title">删除这个手动金手指？</string>
+    <string name="cheat_delete">删除</string>
+    <string name="cheat_manual_name_fmt">手动 %1$s</string>
+    <string name="common_cancel">取消</string>
+    <string name="common_confirm">确定</string>
 </resources>

@@ -1,6 +1,8 @@
 package com.xbw.tv.ui.game
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.input.InputManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -8,20 +10,27 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.xbw.tv.R
+import com.xbw.tv.XbwApplication
 import com.xbw.tv.core.RetroCore
 import com.xbw.tv.core.RomProvider
+import com.xbw.tv.data.local.CheatStore
 import com.xbw.tv.data.model.GameItem
+import com.xbw.tv.data.net.CheatCodec
+import com.xbw.tv.data.net.CheatLibrary
 import com.xbw.tv.data.net.CheatParser
+import com.xbw.tv.data.net.CheatPlatform
 import com.xbw.tv.data.update.UpdatePrompt
 import com.xbw.tv.databinding.ActivityNativeGameBinding
 import com.xbw.tv.input.GameButton
+import com.xbw.tv.input.GamepadManager
 import com.xbw.tv.input.KeySettings
 import com.xbw.tv.ui.common.Nav
+import com.xbw.tv.ui.common.TvFocusAnimator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,13 +45,17 @@ import java.io.File
  *  - 手柄按键不再经过"合成 KeyboardEvent → 站点混淆 JS"链路，USB 手柄
  *    任何未映射按键都被本类吞掉，不会掉进系统焦点黑洞。
  *
- * 【更新：支持双人】
- * 输入模型：物理手柄deviceId映射player(0/1)，keyCode →（KeySettings.logicalOf）→ GameButton → retro 位图。
- * 摇杆 AXIS 运动事件也折算成方向位（很多 USB 手柄方向是轴不是十字键）。
+ * 输入模型：物理手柄 deviceId 映射 player(0/1)，keyCode →（KeySettings.logicalOf）
+ * → GameButton → retro 位图。摇杆 AXIS 运动事件也折算成方向位。
+ * 遥控器/键盘固定 1P 且不占手柄槽位（否则遥控器按一下就把 1P 抢了）。
  *
  * 帧率铁律：仿真线程绝不能碰 ANativeWindow_lock（会等 SurfaceFlinger 放行，
  * 把循环压到 ~50Hz，音频喂不饱 → 游戏慢 17%、音调偏低）。视频走 3 槽交接池
  * 交给独立渲染线程，主时钟是 AudioTrack 的 WRITE_BLOCKING。详见 xbw_core.c。
+ *
+ * 按键路由：loading / 金手指面板 / 工具条 / 游戏 四种模式各一个函数，
+ * dispatchKeyEvent 只做分流——之前 5 个模式挤在一个 130 行的 when 里，
+ * 加载失败与加载中两段退出逻辑还逐字重复。
  */
 class NativeGameActivity : AppCompatActivity() {
 
@@ -65,6 +78,15 @@ class NativeGameActivity : AppCompatActivity() {
         /** U盘本地 ROM 的绝对路径（有值时跳过下载与 play 页，直接进核心） */
         const val EXTRA_LOCAL_PATH = "extra_local_path"
 
+        /** 手动金手指的持久化前缀（站点码直接存原始段，用来区分两者） */
+        private const val MANUAL_PREFIX = "m:"
+
+        /** 菜单键同时是游戏键时，按住多久算"呼出菜单" */
+        private const val MENU_LONG_PRESS_MS = 550L
+
+        /** 长按 START 的 repeat 计数阈值（START 是游戏键，不能单击就当菜单） */
+        private const val START_LONG_PRESS_REPEAT = 8
+
         /** GameButton → libretro JOYPAD 位（键名以 retro.h 1.10 为准） */
         private val RETRO_BIT: Map<GameButton, Int> = mapOf(
             GameButton.B to RetroCore.ID_B,          // NES B 键
@@ -82,13 +104,19 @@ class NativeGameActivity : AppCompatActivity() {
             GameButton.L3 to RetroCore.ID_L3,
             GameButton.R3 to RetroCore.ID_R3,
         )
-        // 最大支持2玩家
+
+        /** 最大支持 2 玩家 */
         private const val MAX_PLAYER = 2
     }
 
     private lateinit var binding: ActivityNativeGameBinding
     private val core = RetroCore()
     private val handler = Handler(Looper.getMainLooper())
+    private val repo by lazy { XbwApplication.repository(application) }
+    private val gamepads by lazy { GamepadManager.get(this) }
+    private val inputManager: InputManager? by lazy {
+        getSystemService(Context.INPUT_SERVICE) as? InputManager
+    }
 
     private var gameId = ""
     private var gameName = ""
@@ -105,34 +133,63 @@ class NativeGameActivity : AppCompatActivity() {
     private var toolbarVisible = false
     private var paused = false
     private var stopped = false
-    /** ROM/核心加载失败：loading 层保持可见，此时 BACK/手柄任意退出键直接 finish（不弹确认框，避免被困） */
+    /** ROM/核心加载失败：loading 层保持可见，此时 BACK/手柄任意退出键直接 finish */
     private var loadFailed = false
 
-    // 金手指状态：FC（fceumm）走站点 RAM 码（retro_cheat_set），
-    // 街机（fbneo）走 cheat ini 转成的 core options（retro_cheat_set 是空函数）
+    // ── 金手指状态 ────────────────────────────────────────────────────
+    // 除街机外的四套核心（fceumm/snes9x/mgba/genesis_plus_gx）都实现了 retro_cheat_set；
+    // fbneo 的是空函数，改走 cheat ini → core option。
+    // 数据来源三层：站点 /cheat（只有 FC 有）→ GitHub 金手指库（CDN，按 ROM 名匹配）
+    // → 手动输入（Game Genie / PAR / GameShark），码型由 CheatCodec 按核心校验。
     private var coreName = ""
+    /** 实际加载的 ROM 文件名，用作金手指库匹配的主键（No-Intro 命名时命中率最高） */
+    private var romFileName = ""
     private var cheatPanelVisible = false
     private var cheatsLoaded = false
+    private var cheatsLoading = false
     private var cheats: List<CheatParser.Cheat> = emptyList()
+    /** 这批码是否来自 GitHub 金手指库（面板副标题据此标明来源） */
+    private var cheatsFromLibrary = false
     private val enabledCheats = HashSet<Int>()
     private var arcadeOptions: List<RetroCore.CoreOption> = emptyList()
     private var arcadeOptionsLoaded = false
-    private val cheatAdapter = CheatAdapter { pos -> toggleCheat(pos) }
+    private val cheatAdapter = CheatAdapter(
+        onToggle = { pos -> toggleCheat(pos) },
+        onLongPress = { pos -> onCheatLongPress(pos) },
+    )
 
-    // ========== 双人输入改造区 ==========
-    /** 设备ID -> 玩家编号映射，新手柄自动分配 0、1 */
+    private val isArcade get() = coreName == "fbneo"
+
+    /** 当前核心可手输金手指的平台；null = 街机/未知核心 */
+    private val cheatPlatform: CheatPlatform? get() = CheatCodec.ofCore(coreName)
+
+    /** 站点金手指数据只有 FC 有（实测结论见类注释），其他平台跳过无用请求 */
+    private val hasSiteCheats get() = coreName == "fceumm"
+
+    // ── 输入状态 ──────────────────────────────────────────────────────
+    /** 手柄设备ID → 玩家编号（只登记真手柄；遥控器/键盘不占槽位） */
     private val deviceToPlayer = mutableMapOf<Int, Int>()
-    private var nextPlayerIndex = 0
+    /** 判定为遥控器/键盘的设备（固定 1P，缓存结果避免每个按键都 hasKeys 探测） */
+    private val softDevices = HashSet<Int>()
 
-    /** 每个玩家独立按键状态 */
     private val padBits = IntArray(MAX_PLAYER) { 0 }
     private val heldButtons = Array(MAX_PLAYER) { HashSet<GameButton>() }
     private val axisBits = IntArray(MAX_PLAYER) { 0 }
-    // ===================================
 
-    private val stateFile: File by lazy {
-        File(filesDir, "roms/$gameId/quick.state")
+    /** 菜单键长按判定：短按下发游戏，长按呼出工具条 */
+    private var menuLongPressConsumed = false
+    private val menuLongPressAction = Runnable {
+        menuLongPressConsumed = true
+        showToolbar()
     }
+
+    private val deviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {}
+        override fun onInputDeviceChanged(deviceId: Int) {}
+        override fun onInputDeviceRemoved(deviceId: Int) = releaseDevice(deviceId)
+    }
+
+    private val stateFile: File by lazy { File(filesDir, "roms/$gameId/quick.state") }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -158,9 +215,7 @@ class NativeGameActivity : AppCompatActivity() {
 
         if (gameId.isNotEmpty()) {
             lifecycleScope.launch {
-                com.xbw.tv.XbwApplication.repository(application).markPlayed(
-                    GameItem(id = gameId, name = gameName, coverUrl = coverUrl, playUrl = playUrl)
-                )
+                repo.markPlayed(GameItem(id = gameId, name = gameName, coverUrl = coverUrl, playUrl = playUrl))
             }
         }
 
@@ -171,7 +226,11 @@ class NativeGameActivity : AppCompatActivity() {
         })
 
         wireToolbar()
+        wireCheatPanel()
+        applyPanelSizes()
         binding.hintBar.postDelayed({ binding.hintBar.visibility = View.GONE }, 6000)
+
+        registerDeviceListener()
 
         // 进游戏时静默检测是否需要升级（设置里可关；只有真有新版本才弹窗）
         UpdatePrompt.autoCheckOnGameStart(this)
@@ -182,7 +241,7 @@ class NativeGameActivity : AppCompatActivity() {
     // ── 启动流水线：ROM 下载(缓存) → 核心加载 → 音频 → 仿真线程 ──────────
     private fun loadAndRun() {
         lifecycleScope.launch {
-            binding.loadingText.text = "正在准备 ROM…"
+            binding.loadingText.text = getString(R.string.game_loading_rom)
             val result = withContext(Dispatchers.IO) {
                 // ROM 下载进度 → 主线程刷进度条（IO 线程回调，节流 ~100ms/次）
                 val onProgress: (Long, Long) -> Unit = { done, total ->
@@ -208,7 +267,7 @@ class NativeGameActivity : AppCompatActivity() {
             val spec = when (result) {
                 is RomProvider.RomResult.Ready -> result.spec
                 is RomProvider.RomResult.Unsupported -> {
-                    failLoad("${result.platform} 暂无原生核心（可在设置里查看已支持平台）")
+                    failLoad(getString(R.string.game_core_missing_fmt, result.platform))
                     return@launch
                 }
                 is RomProvider.RomResult.Failed -> {
@@ -217,9 +276,13 @@ class NativeGameActivity : AppCompatActivity() {
                 }
             }
             coreName = spec.coreName
+            romFileName = spec.romFile.name
             binding.loadingBar.visibility = View.GONE
-            binding.loadingText.text = if (spec.fromCache) "ROM 已就绪，正在启动 ${spec.coreName} 核心…"
-            else "正在启动 ${spec.coreName} 核心…"
+            binding.loadingText.text = if (spec.fromCache) {
+                getString(R.string.game_loading_core_cache_fmt, spec.coreName)
+            } else {
+                getString(R.string.game_loading_core_fmt, spec.coreName)
+            }
             val ok = withContext(Dispatchers.IO) {
                 var ok = core.loadCore(this@NativeGameActivity, spec.coreName, spec.systemDir, spec.romFile)
                 // 修改版 zip 的驱动名可能不在本版 FBNeo 数据表里 → 逐段兜底基础版
@@ -231,6 +294,8 @@ class NativeGameActivity : AppCompatActivity() {
                     }
                 }
                 if (!ok) return@withContext false
+                // 上次开着的金手指：核心一加载就恢复，不必等面板打开
+                restoreSavedCheats()
                 val av = core.avInfo()   // [w, h, fps*100, rate]
                 core.startAudio(if (av[3] > 0) av[3] else 44100)
                 core.setSurface(binding.gameSurface.holder.surface)
@@ -238,20 +303,61 @@ class NativeGameActivity : AppCompatActivity() {
             }
             if (stopped) return@launch
             if (!ok) {
-                failLoad("核心加载失败")
+                failLoad(getString(R.string.game_core_load_failed))
                 return@launch
             }
             binding.loadingOverlay.visibility = View.GONE
-            binding.metaBadge.text = "$gameName · ${spec.coreName}"
+            binding.metaBadge.text = getString(R.string.game_meta_fmt, gameName, spec.coreName)
             binding.metaBadge.visibility = View.VISIBLE
         }
+    }
+
+    /** 进游戏时恢复上次的金手指（离线：站点码从原始段直接还原，不联网） */
+    private fun restoreSavedCheats() {
+        if (gameId.isBlank()) return
+        if (isArcade) {
+            restoreArcadeSelections()
+            return
+        }
+        val codes = CheatStore.enabled(this, gameId).flatMap { key ->
+            when {
+                key.startsWith(MANUAL_PREFIX) -> listOf(key.removePrefix(MANUAL_PREFIX))
+                // 库条目按 "lib:" + 码（多段用 | 连接）持久化
+                key.startsWith(CheatLibrary.LIB_PREFIX) ->
+                    key.removePrefix(CheatLibrary.LIB_PREFIX)
+                        .split(CheatLibrary.CODE_SEP)
+                        .filter { it.isNotBlank() }
+                else -> CheatParser.parseOne(key)?.codes.orEmpty()
+            }
+        }
+        if (codes.isNotEmpty()) {
+            core.setCheats(codes)
+            Log.i("NativeGame", "restored ${codes.size} cheats id=$gameId")
+        }
+    }
+
+    /** 街机：把上次选中的 core option 打回核心（选项在 loadCore 时已由核心下发） */
+    private fun restoreArcadeSelections() {
+        if (!arcadeOptionsLoaded) {
+            arcadeOptions = core.coreOptions()
+            arcadeOptionsLoaded = true
+        }
+        var applied = 0
+        for (o in arcadeOptions) {
+            val idx = CheatStore.arcadeIndex(this, gameId, o.key)
+            if (idx in o.values.indices && idx != o.currentIndex) {
+                core.setCoreOption(o, idx)
+                applied++
+            }
+        }
+        if (applied > 0) Log.i("NativeGame", "restored $applied arcade cheats id=$gameId")
     }
 
     private fun failLoad(msg: String) {
         // 加载失败：loading 层保持，BACK/手柄退出键直接 finish（见 dispatchKeyEvent 的 loadFailed 分支）
         loadFailed = true
         binding.loadingBar.visibility = View.GONE
-        binding.loadingText.text = "$msg\n按返回键退出"
+        binding.loadingText.text = getString(R.string.game_load_failed_exit, msg)
         toast(msg)
     }
 
@@ -268,53 +374,82 @@ class NativeGameActivity : AppCompatActivity() {
             val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
             binding.loadingBar.visibility = View.VISIBLE
             binding.loadingBar.progress = pct
-            binding.loadingText.text = "正在下载 ROM… %d%%（%.1f/%.1f MB）".format(pct, mb, total / 1048576.0)
+            binding.loadingText.text =
+                getString(R.string.game_loading_download_fmt, pct, mb, total / 1048576.0)
         } else {
-            binding.loadingText.text = "正在下载 ROM… %.1f MB".format(mb)
+            binding.loadingText.text = getString(R.string.game_loading_download_size_fmt, mb)
         }
     }
 
     // ── 工具条 ─────────────────────────────────────────────────────────
     private fun wireToolbar() {
         binding.btnPause.setOnClickListener { togglePause() }
-        binding.btnReset.setOnClickListener { core.reset(); toast("已重置") }
-        binding.btnSaveState.setOnClickListener {
-            val bytes = core.saveState()
-            if (bytes != null) {
-                stateFile.writeBytes(bytes)
-                toast("已存档（${bytes.size / 1024} KB）")
-            } else toast("存档失败：核心未运行")
+        binding.btnReset.setOnClickListener {
+            core.reset()
+            toast(getString(R.string.game_reset_done))
         }
-        binding.btnLoadState.setOnClickListener {
-            if (stateFile.exists() && core.loadState(stateFile.readBytes())) toast("已读档")
-            else toast("没有即时存档")
-        }
+        binding.btnSaveState.setOnClickListener { saveQuickState() }
+        binding.btnLoadState.setOnClickListener { loadQuickState() }
         binding.btnCheat.setOnClickListener { openCheatPanel() }
-        binding.btnCheatOffAll.setOnClickListener { clearCheats() }
-        binding.btnFavorite.setOnClickListener {
-            lifecycleScope.launch {
-                val repo = com.xbw.tv.XbwApplication.repository(application)
-                val added = repo.toggleFavorite(favoriteItem())
-                binding.btnFavorite.text = if (added) "已收藏" else "收藏"
-                toast(if (added) "已加入收藏" else "已取消收藏")
-            }
-        }
+        binding.btnFavorite.setOnClickListener { toggleFavorite() }
         binding.btnExit.setOnClickListener { confirmExit() }
 
-        binding.cheatList.layoutManager = LinearLayoutManager(this)
-        // 同大厅：item 动画与焦点缩放冲突会把行弄丢，直接关掉
-        binding.cheatList.itemAnimator = null
-        binding.cheatList.adapter = cheatAdapter
+        for (btn in listOf(
+            binding.btnPause, binding.btnReset, binding.btnSaveState, binding.btnLoadState,
+            binding.btnCheat, binding.btnFavorite, binding.btnExit
+        )) {
+            TvFocusAnimator.attach(btn, scaleFocused = 1.06f, liftToFront = false)
+        }
+    }
+
+    private fun saveQuickState() {
+        val bytes = core.saveState()
+        if (bytes == null) {
+            toast(getString(R.string.game_state_save_failed))
+            return
+        }
+        // U盘进游戏时 roms/<id>/ 可能还不存在，直接 writeBytes 会抛 IOException 把页面崩掉
+        val ok = runCatching {
+            stateFile.parentFile?.mkdirs()
+            stateFile.writeBytes(bytes)
+        }.isSuccess
+        toast(
+            if (ok) getString(R.string.game_state_saved_fmt, bytes.size / 1024)
+            else getString(R.string.game_state_save_failed)
+        )
+    }
+
+    private fun loadQuickState() {
+        if (!stateFile.exists()) {
+            toast(getString(R.string.game_state_missing))
+            return
+        }
+        if (!core.running) {
+            toast(getString(R.string.game_core_not_running))
+            return
+        }
+        val ok = runCatching { core.loadState(stateFile.readBytes()) }.getOrDefault(false)
+        toast(getString(if (ok) R.string.game_state_saved else R.string.game_state_load_failed))
+    }
+
+    private fun toggleFavorite() {
+        lifecycleScope.launch {
+            val added = repo.toggleFavorite(favoriteItem())
+            binding.btnFavorite.text =
+                getString(if (added) R.string.game_favorited else R.string.game_favorite)
+            toast(getString(if (added) R.string.game_fav_added else R.string.game_fav_removed))
+        }
     }
 
     private fun togglePause() {
         if (!core.running) return
         paused = !paused
         core.setPaused(paused)
-        binding.btnPause.text = if (paused) "继续" else "暂停"
+        binding.btnPause.text = getString(if (paused) R.string.game_resume else R.string.game_pause)
     }
 
     private fun showToolbar() {
+        if (cheatPanelVisible) hideCheatPanelInternal()
         toolbarVisible = true
         clearAllPad()
         binding.toolbar.visibility = View.VISIBLE
@@ -322,21 +457,21 @@ class NativeGameActivity : AppCompatActivity() {
         binding.toolbar.post { binding.btnPause.requestFocus() }
     }
 
-    private fun favoriteItem() = com.xbw.tv.data.model.GameItem(
+    private fun favoriteItem() = GameItem(
         id = gameId,
         name = gameName,
         coverUrl = coverUrl,
         playUrl = playUrl,
         tags = tags,
-        source = com.xbw.tv.data.model.GameItem.SOURCE_FAVORITE
+        source = GameItem.SOURCE_FAVORITE
     )
 
     private fun refreshFavoriteLabel() {
         if (gameId.isEmpty()) return
         lifecycleScope.launch {
-            val repo = com.xbw.tv.XbwApplication.repository(application)
-            val fav = withContext(kotlinx.coroutines.Dispatchers.IO) { repo.isFavorite(gameId) }
-            binding.btnFavorite.text = if (fav) "已收藏" else "收藏"
+            val fav = withContext(Dispatchers.IO) { repo.isFavorite(gameId) }
+            binding.btnFavorite.text =
+                getString(if (fav) R.string.game_favorited else R.string.game_favorite)
         }
     }
 
@@ -346,23 +481,60 @@ class NativeGameActivity : AppCompatActivity() {
         binding.gameSurface.requestFocus()
     }
 
-    // ── 金手指面板（FC=RAM 码开关，街机=选项环切）──────────────────────
+    // ── 金手指面板 ─────────────────────────────────────────────────────
+    private fun wireCheatPanel() {
+        binding.cheatList.layoutManager = LinearLayoutManager(this)
+        // 同大厅：item 动画与焦点缩放冲突会把行弄丢，直接关掉
+        binding.cheatList.itemAnimator = null
+        binding.cheatList.adapter = cheatAdapter
+        binding.btnCheatOffAll.setOnClickListener { clearCheats() }
+        binding.btnCheatAdd.setOnClickListener { showManualCheatDialog() }
+        TvFocusAnimator.attach(binding.btnCheatAdd, scaleFocused = 1.04f, liftToFront = false)
+        TvFocusAnimator.attach(binding.btnCheatOffAll, scaleFocused = 1.04f, liftToFront = false)
+    }
+
+    /** 面板高度跟着屏幕走：低密度盒子上固定 360dp 会顶出屏幕外 */
+    private fun applyPanelSizes() {
+        val dm = resources.displayMetrics
+        val listHeight = (dm.heightPixels * 0.52f).toInt().coerceAtLeast((160 * dm.density).toInt())
+        binding.cheatList.layoutParams = binding.cheatList.layoutParams.apply { height = listHeight }
+    }
+
+    /** 该核心是否支持金手指：街机走 cheat ini 选项，其余四套核心都实现了 retro_cheat_set */
+    private fun supportsCheats() = isArcade || cheatPlatform != null
+
     private fun openCheatPanel() {
         if (!core.loaded || !core.running) {
-            toast("核心未运行")
+            toast(getString(R.string.game_core_not_running))
             return
         }
-        if (coreName != "fceumm" && coreName != "fbneo") {
-            toast("该平台暂不支持金手指（当前支持 FC / 街机）")
+        if (!supportsCheats()) {
+            toast(getString(R.string.cheat_unsupported))
             return
         }
         clearAllPad()
         toolbarVisible = false
         binding.toolbar.visibility = View.GONE
+
         cheatPanelVisible = true
+        binding.cheatScrim.visibility = View.VISIBLE
         binding.cheatPanel.visibility = View.VISIBLE
-        binding.cheatTitle.text = "金手指 · $gameName"
-        if (coreName == "fbneo") loadArcadeOptions() else loadFcCheats()
+        binding.cheatTitle.text = getString(R.string.cheat_title_fmt, gameName)
+        updateCheatSubtitle()
+
+        if (isArcade) loadArcadeOptions() else loadCheats()
+    }
+
+    private fun hideCheatPanelInternal() {
+        cheatPanelVisible = false
+        binding.cheatPanel.visibility = View.GONE
+        binding.cheatScrim.visibility = View.GONE
+    }
+
+    /** 关面板直接回工具条：省得玩家再按一次呼出键（原来只把焦点丢回画面） */
+    private fun hideCheatPanel() {
+        hideCheatPanelInternal()
+        showToolbar()
     }
 
     /** 街机：选项在 loadCore 时已由核心下发，读出来渲染即可 */
@@ -372,42 +544,102 @@ class NativeGameActivity : AppCompatActivity() {
             arcadeOptionsLoaded = true
             if (arcadeOptions.isEmpty()) Log.i("NativeGame", "no arcade cheat options id=$gameId")
         }
+        showCheatLoading(false)
         renderArcadeRows()
-        focusFirstCheat()
+        updateCheatSubtitle()
+        focusCheatDefault()
     }
 
-    private fun loadFcCheats() {
-        if (!cheatsLoaded) {
-            cheatsLoaded = true
-            lifecycleScope.launch {
-                val list = try {
-                    withContext(Dispatchers.IO) {
-                        com.xbw.tv.XbwApplication.repository(application).fetchCheats(gameId)
-                    }
+    private fun loadCheats() {
+        if (cheatsLoaded) {
+            renderCheats()
+            updateCheatSubtitle()
+            focusCheatDefault()
+            return
+        }
+        if (cheatsLoading) return
+        cheatsLoading = true
+        showCheatLoading(true)
+        lifecycleScope.launch {
+            // 1) 站点金手指：只有 FC 有数据（2026-12 实测），失败不阻断，继续走库
+            var siteFailed = false
+            val site = if (hasSiteCheats) {
+                try {
+                    withContext(Dispatchers.IO) { repo.fetchCheats(gameId) }
                 } catch (e: Exception) {
-                    Log.w("NativeGame", "fetch cheats failed id=$gameId", e)
-                    cheatsLoaded = false   // 失败后下次打开重试
-                    if (cheatPanelVisible) {
-                        hideCheatPanel()
-                        toast("金手指获取失败")
-                    }
-                    return@launch
+                    Log.w("NativeGame", "fetch site cheats failed id=$gameId", e)
+                    siteFailed = true
+                    emptyList()
                 }
-                if (!cheatPanelVisible) return@launch   // 等待期间面板已被关掉
-                cheats = list
-                renderFcCheats()
-                focusFirstCheat()
+            } else emptyList()
+
+            // 2) 站点没有 → GitHub 金手指库（libretro-database，走 jsDelivr CDN）。
+            //    库条目按 ROM 名精确匹配，失败/没收录都返回空，不影响手动输入。
+            val lib = if (site.isEmpty()) {
+                val platform = cheatPlatform
+                if (platform != null && CheatLibrary.systemDir(platform) != null) {
+                    if (cheatPanelVisible) {
+                        showCheatLoading(true, R.string.cheat_lib_loading)
+                    }
+                    withContext(Dispatchers.IO) {
+                        CheatLibrary.fetch(platform, cheatNames(), filesDir)
+                    }
+                } else emptyList()
+            } else emptyList()
+
+            cheatsLoading = false
+            // 站点请求失败且库也没兜到东西：保留"下次打开重试"的机会，并提示一次
+            cheatsLoaded = !(siteFailed && lib.isEmpty())
+            cheatsFromLibrary = site.isEmpty() && lib.isNotEmpty()
+            cheats = site + lib + manualCheats()
+            syncEnabledFromStore()
+            applyCheats()
+            if (siteFailed && lib.isEmpty() && cheatPanelVisible) {
+                toast(getString(R.string.cheat_fetch_failed))
             }
-        } else {
-            renderFcCheats()
-            focusFirstCheat()
+            if (!cheatPanelVisible) return@launch   // 等待期间面板已关（列表已缓存，下次直接用）
+            showCheatLoading(false)
+            renderCheats()
+            updateCheatSubtitle()
+            focusCheatDefault()
         }
     }
 
-    private fun showEmptyOrList(empty: Boolean) {
-        binding.cheatEmpty.visibility = if (empty) View.VISIBLE else View.GONE
-        binding.cheatList.visibility = if (empty) View.GONE else View.VISIBLE
-        binding.btnCheatOffAll.visibility = if (empty) View.GONE else View.VISIBLE
+    /**
+     * 金手指库匹配用的候选名，顺序即优先级。
+     *
+     * libretro-database 的 cht 文件按 No-Intro 英文名命名，所以 **ROM 文件名**是
+     * 最可靠的主键；站点标题多为中文（"超级马里奥3"）基本匹配不上，只作兜底。
+     */
+    private fun cheatNames(): List<String> = buildList {
+        if (romFileName.isNotBlank()) add(romFileName)
+        localRomPath?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.isNotBlank() }?.let { add(it) }
+        if (gameName.isNotBlank()) add(gameName)
+    }.distinct()
+
+    private fun manualCheats(): List<CheatParser.Cheat> =
+        CheatStore.manualCodes(this, gameId).map { manualCheat(it) }
+
+    private fun manualCheat(code: String) = CheatParser.Cheat(
+        name = getString(R.string.cheat_manual_name_fmt, code),
+        code = code,
+        raw = code,
+        key = MANUAL_PREFIX + code,
+    )
+
+    /** 从本地记忆恢复"哪些条目是开着的"（按持久化 key 匹配，站点顺序变了也不怕） */
+    private fun syncEnabledFromStore() {
+        val saved = CheatStore.enabled(this, gameId)
+        enabledCheats.clear()
+        cheats.forEachIndexed { i, c -> if (c.key in saved) enabledCheats.add(i) }
+    }
+
+    private fun saveEnabledCheats() {
+        CheatStore.saveEnabled(
+            this, gameId,
+            enabledCheats.mapNotNull { cheats.getOrNull(it)?.key }.toSet()
+        )
     }
 
     private fun fcRow(i: Int) = CheatAdapter.Row(cheats[i].name, cheats[i].raw, i in enabledCheats)
@@ -418,130 +650,281 @@ class NativeGameActivity : AppCompatActivity() {
         on = o.currentIndex != 0,   // "0 - Disabled" 视为关闭
     )
 
-    private fun renderFcCheats() {
+    private fun renderCheats() {
+        cheatAdapter.nextFocusDownId = R.id.btn_cheat_add
         showEmptyOrList(cheats.isEmpty())
         cheatAdapter.submit(cheats.indices.map { fcRow(it) })
     }
 
     private fun renderArcadeRows() {
+        cheatAdapter.nextFocusDownId = R.id.btn_cheat_off_all
         showEmptyOrList(arcadeOptions.isEmpty())
         cheatAdapter.submit(arcadeOptions.map { arcadeRow(it) })
     }
 
-    /** notifyDataSetChanged 后子 View 要等下一帧布局才存在，重试直到首行可聚焦 */
-    private fun focusFirstCheat(attempt: Int = 0) {
-        if (attempt >= 6) return
-        if (attempt == 0) binding.cheatList.scrollToPosition(0)   // 可能已滚到列表底部
+    private fun showCheatLoading(loading: Boolean, msgRes: Int = R.string.cheat_loading) {
+        binding.cheatLoading.text = getString(msgRes)
+        binding.cheatLoading.visibility = if (loading) View.VISIBLE else View.GONE
+        binding.cheatSubtitle.visibility = if (loading) View.GONE else View.VISIBLE
+        if (loading) {
+            binding.cheatEmpty.visibility = View.GONE
+            binding.cheatList.visibility = View.GONE
+            binding.btnCheatAdd.visibility = View.GONE
+            binding.btnCheatOffAll.visibility = View.GONE
+        }
+    }
+
+    private fun showEmptyOrList(empty: Boolean) {
+        binding.cheatEmpty.text = when {
+            isArcade -> getString(R.string.cheat_empty_arcade)
+            // GBA 库全是 CodeBreaker 8+4，核心只认 8+8，只能手输 GameShark/AR v3
+            cheatPlatform == CheatPlatform.GBA -> getString(R.string.cheat_empty_gba)
+            else -> getString(R.string.cheat_empty_fmt, formatName())
+        }
+        binding.cheatEmpty.visibility = if (empty) View.VISIBLE else View.GONE
+        binding.cheatList.visibility = if (empty) View.GONE else View.VISIBLE
+        // 手动输入对 FC/SFC/MD/GBA 都可用（站点只有 FC 有数据，其余平台完全靠手输）；
+        // "全部关闭"始终保留——空表时也要有个可聚焦落点，
+        // 否则面板里没有可聚焦控件，遥控器方向键会跑到画面上，看着像卡死
+        binding.btnCheatAdd.visibility = if (isArcade) View.GONE else View.VISIBLE
+        binding.btnCheatOffAll.visibility = View.VISIBLE
+    }
+
+    /** 当前平台认的码型说明（手动输入框提示、格式错误提示都用它） */
+    private fun formatName(): String = when (cheatPlatform) {
+        CheatPlatform.FC -> getString(R.string.cheat_format_fc)
+        CheatPlatform.SFC -> getString(R.string.cheat_format_sfc)
+        CheatPlatform.MD -> getString(R.string.cheat_format_md)
+        CheatPlatform.GBA -> getString(R.string.cheat_format_gba)
+        null -> ""
+    }
+
+    private fun updateCheatSubtitle() {
+        if (isArcade) {
+            binding.cheatSubtitle.text =
+                getString(R.string.cheat_subtitle_fmt, arcadeOptions.size, arcadeOptions.count { it.currentIndex != 0 })
+            return
+        }
+        // 标明来源：库里的条目标题是英文（"Infinite Lives"），和站点中文码混在一起
+        // 会让用户以为是站点给的，切回站点数据失效时也分不清
+        binding.cheatSubtitle.text = if (cheatsFromLibrary) {
+            getString(R.string.cheat_subtitle_lib_fmt, cheats.size, enabledCheats.size)
+        } else {
+            getString(R.string.cheat_subtitle_fmt, cheats.size, enabledCheats.size)
+        }
+    }
+
+    private fun focusCheatDefault() {
+        when {
+            isArcade && arcadeOptions.isEmpty() -> binding.btnCheatOffAll.requestFocus()
+            !isArcade && cheats.isEmpty() -> binding.btnCheatAdd.requestFocus()
+            else -> focusRow(0)
+        }
+    }
+
+    /**
+     * 聚焦第 [target] 行。notifyDataSetChanged 之后子 View 要等下一帧布局才存在，
+     * requestFocus 也可能因面板尚未完成布局返回 false —— 两者都要重试。
+     * 原来"首行 / 末行"各写了一份 40ms×6 递归，逻辑相同，合并成一个。
+     */
+    private fun focusRow(target: Int, attempt: Int = 0) {
+        if (!cheatPanelVisible || cheatAdapter.itemCount == 0) return
+        val pos = target.coerceIn(0, cheatAdapter.itemCount - 1)
+        if (attempt == 0) binding.cheatList.scrollToPosition(pos)
         binding.cheatList.postDelayed({
             if (!cheatPanelVisible) return@postDelayed
-            val vh = binding.cheatList.findViewHolderForAdapterPosition(0)
-            // requestFocus 可能因面板尚未完成布局而失败（返回 false），要和"行还没生成"一样重试
-            if (vh == null || !vh.itemView.requestFocus()) focusFirstCheat(attempt + 1)
+            val vh = binding.cheatList.findViewHolderForAdapterPosition(pos)
+            if (vh != null && vh.itemView.requestFocus()) return@postDelayed
+            if (attempt < 6) {
+                focusRow(pos, attempt + 1)
+            } else if (pos == cheatAdapter.itemCount - 1) {
+                // scrollToPosition 还没落到底：退而聚焦最后一个可见行
+                (0 until binding.cheatList.childCount)
+                    .mapNotNull { binding.cheatList.getChildAt(it) }
+                    .lastOrNull()?.requestFocus()
+            }
         }, 40L)
     }
 
-    /** 焦点落在第几行；焦点不在列表上返回 -1 */
     private fun focusedCheatPosition(): Int {
         val child = binding.cheatList.focusedChild ?: return -1
         return binding.cheatList.getChildAdapterPosition(child)
     }
 
-    private fun focusIsLastCheatRow(): Boolean {
-        val pos = focusedCheatPosition()
-        return pos >= 0 && pos == cheatAdapter.itemCount - 1
-    }
+    private fun focusIsLastCheatRow(): Boolean =
+        focusedCheatPosition().let { it >= 0 && it == cheatAdapter.itemCount - 1 }
 
     private fun focusIsFirstCheatRow(): Boolean = focusedCheatPosition() == 0
 
-    /** 从"全部关闭"回到列表末行：先滚到底，再聚焦最后一个已绑定行，滚完没到底就重试 */
-    private fun focusLastCheatRow(attempt: Int = 0) {
-        if (!cheatPanelVisible || cheatAdapter.itemCount == 0) return
-        binding.cheatList.scrollToPosition(cheatAdapter.itemCount - 1)
-        binding.cheatList.postDelayed({
-            if (!cheatPanelVisible) return@postDelayed
-            val vh = binding.cheatList.findViewHolderForAdapterPosition(cheatAdapter.itemCount - 1)
-            if (vh != null) {
-                if (!vh.itemView.requestFocus() && attempt < 6) focusLastCheatRow(attempt + 1)
-                return@postDelayed
-            }
-            // scrollToPosition 还没滚到底：重试；实在等不到就退而聚焦最后一个可见行
-            if (attempt < 6) focusLastCheatRow(attempt + 1)
-            else (0 until binding.cheatList.childCount)
-                .mapNotNull { binding.cheatList.getChildAt(it) }
-                .lastOrNull()?.requestFocus()
-        }, 40L)
-    }
-
     private fun toggleCheat(pos: Int) {
-        if (coreName == "fbneo") {
-            if (pos !in arcadeOptions.indices) return
-            val o = arcadeOptions[pos]
+        if (isArcade) {
+            val o = arcadeOptions.getOrNull(pos) ?: return
             if (o.values.isEmpty()) return
             // 环切取值：native 标 dirty，下一帧核心重读并打补丁
-            core.setCoreOption(o, (o.currentIndex + 1) % o.values.size)
+            val next = (o.currentIndex + 1) % o.values.size
+            core.setCoreOption(o, next)
+            CheatStore.saveArcadeIndex(this, gameId, o.key, next)
             cheatAdapter.update(pos, arcadeRow(o))
+            updateCheatSubtitle()
             return
         }
         if (pos !in cheats.indices) return
-        val on = pos !in enabledCheats
-        if (on) enabledCheats.add(pos) else enabledCheats.remove(pos)
+        if (pos in enabledCheats) enabledCheats.remove(pos) else enabledCheats.add(pos)
         cheatAdapter.update(pos, fcRow(pos))
         applyCheats()
+        saveEnabledCheats()
+        updateCheatSubtitle()
+    }
+
+    private fun onCheatLongPress(pos: Int) {
+        if (isArcade) return
+        val c = cheats.getOrNull(pos) ?: return
+        if (!c.key.startsWith(MANUAL_PREFIX)) return
+        Nav.confirm(
+            this,
+            getString(R.string.cheat_manual_delete_title),
+            c.raw,
+            getString(R.string.cheat_delete),
+            getString(R.string.common_cancel)
+        ) { deleteManualCheat(pos) }
+    }
+
+    private fun deleteManualCheat(pos: Int) {
+        val c = cheats.getOrNull(pos) ?: return
+        val enabledKeys = enabledCheats.mapNotNull { cheats.getOrNull(it)?.key }.toSet() - c.key
+        CheatStore.removeManualCode(this, gameId, c.raw)
+        cheats = cheats.toMutableList().also { it.removeAt(pos) }
+        enabledCheats.clear()
+        cheats.forEachIndexed { i, ch -> if (ch.key in enabledKeys) enabledCheats.add(i) }
+        CheatStore.saveEnabled(this, gameId, enabledKeys)
+        applyCheats()
+        renderCheats()
+        updateCheatSubtitle()
+        if (cheats.isEmpty()) binding.btnCheatAdd.requestFocus() else focusRow(pos)
+        toast(getString(R.string.cheat_manual_deleted))
+    }
+
+    /**
+     * 手动输入：按当前核心校验码型（各核心接受的格式差异很大，见 CheatCodec）。
+     * 输入用自绘十六进制键盘（[CheatCodeDialog]），不依赖系统输入法——TV 盒子上
+     * 弹 EditText 基本等于死路。格式不合法时对话框不关，避免用户以为加上了。
+     */
+    private fun showManualCheatDialog() {
+        val platform = cheatPlatform ?: return
+        CheatCodeDialog(
+            activity = this,
+            subtitle = formatName(),
+            validate = { raw -> CheatCodec.normalize(platform, raw) },
+            onConfirm = { code -> addManualCheat(code) },
+        ).show()
+    }
+
+    /** 加一条手动码并立即开启；同一条码重复输入只打开已有行，不再加行 */
+    private fun addManualCheat(code: String) {
+        val existing = cheats.indexOfFirst { it.key == MANUAL_PREFIX + code }
+        if (existing >= 0) {
+            enabledCheats.add(existing)
+            applyCheats()
+            saveEnabledCheats()
+            renderCheats()
+            updateCheatSubtitle()
+            focusRow(existing)
+            toast(getString(R.string.cheat_manual_added))
+            return
+        }
+        CheatStore.addManualCode(this, gameId, code)
+        cheats = cheats + manualCheat(code)
+        enabledCheats.add(cheats.lastIndex)
+        applyCheats()
+        saveEnabledCheats()
+        showEmptyOrList(false)
+        renderCheats()
+        updateCheatSubtitle()
+        focusRow(cheats.lastIndex)
+        toast(getString(R.string.cheat_manual_added))
     }
 
     private fun clearCheats() {
-        if (coreName == "fbneo") {
+        if (isArcade) {
             if (arcadeOptions.all { it.currentIndex == 0 }) {
-                toast("当前没有开启的金手指")
+                toast(getString(R.string.cheat_none_enabled))
                 return
             }
-            arcadeOptions.forEach { core.setCoreOption(it, 0) }   // 0 = Disabled
+            arcadeOptions.forEach {
+                core.setCoreOption(it, 0)   // 0 = Disabled
+                CheatStore.saveArcadeIndex(this, gameId, it.key, 0)
+            }
             renderArcadeRows()
-            // submit=notifyDataSetChanged 会销毁持有焦点的行，必须把焦点请回来
-            focusFirstCheat()
-            toast("已全部关闭")
+            updateCheatSubtitle()
+            focusRow(0)
+            toast(getString(R.string.cheat_all_off))
             return
         }
         if (enabledCheats.isEmpty()) {
-            toast("当前没有开启的金手指")
+            toast(getString(R.string.cheat_none_enabled))
             return
         }
         enabledCheats.clear()
-        renderFcCheats()
+        renderCheats()
         applyCheats()
-        focusFirstCheat()
-        toast("已全部关闭")
+        saveEnabledCheats()
+        updateCheatSubtitle()
+        focusCheatDefault()
+        toast(getString(R.string.cheat_all_off))
     }
 
     /** 整表下发：RetroCore 只排队，真正的 retro_cheat_reset/set 在仿真线程执行 */
     private fun applyCheats() {
-        core.setCheats(cheats.filterIndexed { i, _ -> i in enabledCheats }.map { it.code })
-    }
-
-    private fun hideCheatPanel() {
-        cheatPanelVisible = false
-        binding.cheatPanel.visibility = View.GONE
-        binding.gameSurface.requestFocus()
+        // 一条金手指可能由多段码组成（库里的 cht 用 `A+B+C`，MD 的 GG 码尤其常见），
+        // 逐段下发；核心按 index 存放，同一条的多段共用同一个开关状态。
+        core.setCheats(cheats.filterIndexed { i, _ -> i in enabledCheats }.flatMap { it.codes })
     }
 
     private fun confirmExit() {
-        Nav.confirm(this, "退出游戏", "要退出《$gameName》吗？", "退出", "继续玩") { finish() }
+        Nav.confirm(
+            this,
+            getString(R.string.game_exit_title),
+            getString(R.string.game_exit_message_fmt, gameName),
+            getString(R.string.game_exit_confirm),
+            getString(R.string.game_exit_cancel)
+        ) { finish() }
     }
 
     private fun toast(t: String) = Nav.toast(this, t)
 
-    // ========== 双人输入新函数 ==========
-    /** 获取这个手柄对应的player，新手柄自动分配0/1，超过2个全部归1P */
+    // ── 玩家分配 ───────────────────────────────────────────────────────
+    /**
+     * 设备 → 玩家。遥控器/键盘固定 1P 且**不占手柄槽位**：
+     * 旧实现"谁先发事件谁是 1P"，遥控器按一下方向就把 1P 占了，真手柄只能当 2P。
+     */
     private fun getPlayerId(deviceId: Int): Int {
-        if (deviceToPlayer.containsKey(deviceId)) {
-            return deviceToPlayer[deviceId]!!
+        deviceToPlayer[deviceId]?.let { return it }
+        if (deviceId in softDevices) return 0
+        val dev = inputManager?.getInputDevice(deviceId)
+        val isPad = dev != null && gamepads.isGamepad(dev)
+        if (!isPad) {
+            softDevices.add(deviceId)
+            return 0
         }
-        if (nextPlayerIndex < MAX_PLAYER) {
-            deviceToPlayer[deviceId] = nextPlayerIndex
-            Log.d("PlayerMap", "新手柄 device=$deviceId → player=$nextPlayerIndex")
-            return nextPlayerIndex++
-        }
-        return 0
+        val used = deviceToPlayer.values.toSet()
+        val slot = (0 until MAX_PLAYER).firstOrNull { it !in used } ?: 0
+        deviceToPlayer[deviceId] = slot
+        Log.d("PlayerMap", "手柄 device=$deviceId → player=$slot")
+        return slot
+    }
+
+    /** 手柄拔出：释放槽位并清掉它的按键，避免卡键与槽位泄漏 */
+    private fun releaseDevice(deviceId: Int) {
+        softDevices.remove(deviceId)
+        val player = deviceToPlayer.remove(deviceId) ?: return
+        heldButtons[player].clear()
+        axisBits[player] = 0
+        pushBits(player)
+        Log.d("PlayerMap", "手柄移除 device=$deviceId 释放 player=$player")
+    }
+
+    private fun registerDeviceListener() {
+        runCatching { inputManager?.registerInputDeviceListener(deviceListener, handler) }
     }
 
     private fun pushBits(player: Int) {
@@ -550,7 +933,6 @@ class NativeGameActivity : AppCompatActivity() {
         if (bits != padBits[player]) {
             padBits[player] = bits
             core.setInput(player, bits)
-            Log.d("NativeInput", "player=$player bits=0x%x".format(bits))
         }
     }
 
@@ -561,112 +943,136 @@ class NativeGameActivity : AppCompatActivity() {
             pushBits(p)
         }
     }
-    // ===================================
 
-    // ── 输入：物理键 → GameButton → retro 位图 ─────────────────────────
+    // ── 按键路由 ───────────────────────────────────────────────────────
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (isFinishing) return super.dispatchKeyEvent(event)
-        val isGamepad = event.source and (android.view.InputDevice.SOURCE_GAMEPAD or
-                android.view.InputDevice.SOURCE_JOYSTICK) != 0
-        val devId = event.deviceId
-        val player = getPlayerId(devId)
+        // 加载中 / 加载失败：任何退出意图直接 finish。原来这两段逐字重复，
+        // 且加载中 BACK 会被 loading 层挡住，手柄用户"退不出去"。
+        if (loadFailed || (!core.running && isLoading())) return handleExitWhileLoading(event)
+        return when {
+            cheatPanelVisible -> onKeyInCheatPanel(event)
+            toolbarVisible -> onKeyInToolbar(event)
+            else -> onKeyInGame(event)
+        }
+    }
 
-        // ★ 加载失败被困修复：游戏还没跑起来（ROM 下载失败/无核心），
-        //   任何退出意图（BACK / 手柄 B / START / MENU）直接 finish，
-        //   不弹确认框、不走工具条/金手指路由——loading 层全屏时这些
-        //   路由要么没焦点要么被吞，就是"退不出去"的根因
-        if (loadFailed) {
-            if (event.action == KeyEvent.ACTION_UP && (
-                    event.keyCode == KeyEvent.KEYCODE_BACK ||
-                    event.keyCode == KeyEvent.KEYCODE_BUTTON_B ||
-                    event.keyCode == KeyEvent.KEYCODE_BUTTON_START ||
-                    event.keyCode == KeyEvent.KEYCODE_MENU)) {
-                finish()
+    private fun isLoading(): Boolean = binding.loadingOverlay.visibility == View.VISIBLE
+
+    private fun isExitIntent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_UP) return false
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_START,
+            KeyEvent.KEYCODE_MENU -> true
+            else -> false
+        }
+    }
+
+    /** 加载阶段：只放行退出，其余按键全吞（避免未映射键乱焦点） */
+    private fun handleExitWhileLoading(event: KeyEvent): Boolean {
+        if (isExitIntent(event)) finish()
+        return true
+    }
+
+    /**
+     * 工具条模式：焦点交给按钮，只保留收起键。
+     * 单行工具条，上/下方向键全部吞掉——否则焦点会掉到全屏的 SurfaceView 上，
+     * 屏幕上没有任何焦点框，玩家会以为卡死。
+     */
+    private fun onKeyInToolbar(event: KeyEvent): Boolean {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
+                if (event.action == KeyEvent.ACTION_UP) hideToolbar()
                 return true
             }
-            return true   // 其余按键一律吞掉，别让未映射键乱焦点
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> return true
         }
+        if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
+            // 长按刚把工具条唤出来，这一下松手不能又被当成"收起"
+            if (menuLongPressConsumed) menuLongPressConsumed = false else hideToolbar()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
-        // ★ 加载中被困修复：ROM 还在下载/重试（核心没跑起来、loading 层盖全屏）时，
-        //   BACK / 手柄 B / START / MENU 直接 finish。此前只有 loadFailed 才放行，
-        //   但下载重试窗口（最长 1-2 分钟）里 loadFailed=false，BACK 弹的确认框、
-        //   SELECT 开的工具条全被 loading 层挡住，USB 手柄用户出不去。
-        if (!core.running && binding.loadingOverlay.visibility == View.VISIBLE) {
-            if (event.action == KeyEvent.ACTION_UP && (
-                    event.keyCode == KeyEvent.KEYCODE_BACK ||
-                    event.keyCode == KeyEvent.KEYCODE_BUTTON_B ||
-                    event.keyCode == KeyEvent.KEYCODE_BUTTON_START ||
-                    event.keyCode == KeyEvent.KEYCODE_MENU)) {
-                finish()
+    /** 金手指面板模式：焦点在列表/按钮间，BACK 与菜单键关闭 */
+    private fun onKeyInCheatPanel(event: KeyEvent): Boolean {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
+                if (event.action == KeyEvent.ACTION_UP) hideCheatPanel()
                 return true
             }
-            return true   // 加载中其余按键同样吞掉，避免焦点乱跑
-        }
-
-        // 金手指面板模式：焦点交给列表/按钮，只保留关闭键与 BACK
-        if (cheatPanelVisible) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_MENU -> {
-                    if (event.action == KeyEvent.ACTION_UP) hideCheatPanel()
-                    return true
-                }
-                KeyEvent.KEYCODE_BACK -> {
-                    if (event.action == KeyEvent.ACTION_UP) hideCheatPanel()
-                    return true
-                }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    // 末行再按下：RecyclerView 会把搜索吞回自己肚子里，显式交给按钮
-                    if (event.action == KeyEvent.ACTION_UP && focusIsLastCheatRow()) {
-                        binding.btnCheatOffAll.requestFocus(); return true
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                // 末行再按下：RecyclerView 会把搜索吞回自己肚子里，显式交给按钮
+                if (event.action == KeyEvent.ACTION_UP && focusIsLastCheatRow()) {
+                    if (binding.btnCheatAdd.visibility == View.VISIBLE) {
+                        binding.btnCheatAdd.requestFocus()
+                    } else {
+                        binding.btnCheatOffAll.requestFocus()
                     }
+                    return true
                 }
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (event.action != KeyEvent.ACTION_UP) return super.dispatchKeyEvent(event)
-                    when {
-                        // 首行再按上：标题不可聚焦，吞掉免得焦点流落到面板外
-                        focusIsFirstCheatRow() -> return true
-                        // "全部关闭"按上回列表：按钮的 nextFocusUp 指向 RV 本身，
-                        // 自然搜索找不到内部行，显式落回末行
-                        binding.btnCheatOffAll.isFocused -> { focusLastCheatRow(0); return true }
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (event.action != KeyEvent.ACTION_UP) return super.dispatchKeyEvent(event)
+                when {
+                    // 首行再按上：标题不可聚焦，吞掉免得焦点流落到面板外
+                    focusIsFirstCheatRow() -> return true
+                    binding.btnCheatAdd.isFocused || binding.btnCheatOffAll.isFocused -> {
+                        focusRow(cheatAdapter.itemCount - 1)
+                        return true
                     }
                 }
             }
-            // 菜单热键（默认 SELECT）也能关面板
-            if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
-                hideCheatPanel(); return true
+        }
+        if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
+            if (menuLongPressConsumed) menuLongPressConsumed = false else hideCheatPanel()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** 游戏模式：按键 → 玩家位图；菜单键短按下发、长按呼出工具条 */
+    private fun onKeyInGame(event: KeyEvent): Boolean {
+        val player = getPlayerId(event.deviceId)
+
+        // 菜单热键如果同时也是游戏键（默认 SELECT 就是），短按必须照常下发给模拟器：
+        // 旧实现把它整键当菜单，NES 的 Select 功能键永远到不了核心（魂斗罗选双人等全废）。
+        if (event.keyCode == KeySettings.menuHotkey) {
+            val mapped = KeySettings.logicalOf(event.keyCode)
+            if (mapped != null) {
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (event.repeatCount == 0) {
+                            heldButtons[player].add(mapped)
+                            pushBits(player)
+                            handler.postDelayed(menuLongPressAction, MENU_LONG_PRESS_MS)
+                        }
+                    }
+                    KeyEvent.ACTION_UP -> {
+                        handler.removeCallbacks(menuLongPressAction)
+                        heldButtons[player].remove(mapped)
+                        pushBits(player)
+                    }
+                }
+                return true
             }
-            return super.dispatchKeyEvent(event)
+            // 纯菜单键（设置里改成 MENU 等）：单击呼出
+            if (event.action == KeyEvent.ACTION_UP) showToolbar()
+            return true
         }
 
-        // 工具条模式：交系统焦点走按钮，只保留呼出键与 BACK
-        if (toolbarVisible) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_MENU -> {
-                    if (event.action == KeyEvent.ACTION_UP) hideToolbar()
-                    return true
-                }
-                KeyEvent.KEYCODE_BACK -> {
-                    if (event.action == KeyEvent.ACTION_UP) hideToolbar()
-                    return true
-                }
-            }
-            // 菜单热键（默认 SELECT）收起工具条
-            if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
-                hideToolbar(); return true
-            }
-            return super.dispatchKeyEvent(event)
+        if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (event.action == KeyEvent.ACTION_UP) showToolbar()
+            return true
         }
-
-        // 游戏模式
-        if (event.keyCode == KeySettings.menuHotkey ||
-            event.keyCode == KeyEvent.KEYCODE_MENU ||
-            (event.keyCode == KeyEvent.KEYCODE_BUTTON_START && event.repeatCount >= 8)
+        // 长按 START 兜底呼出（START 是游戏键，不能单击就当菜单）
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START &&
+            event.repeatCount >= START_LONG_PRESS_REPEAT
         ) {
-            if (event.action == KeyEvent.ACTION_UP && event.repeatCount < 8) {
-                if (event.keyCode != KeyEvent.KEYCODE_BUTTON_START) showToolbar()
-            } else if (event.action == KeyEvent.ACTION_UP && event.repeatCount >= 8) {
-                showToolbar()
-            }
+            if (event.action == KeyEvent.ACTION_DOWN) showToolbar()
             return true
         }
 
@@ -696,6 +1102,8 @@ class NativeGameActivity : AppCompatActivity() {
 
         // ★ USB 手柄键兜底：任何来自手柄/摇杆、未被映射的键码一律吞掉，
         //   绝不放行给系统（放行 = 焦点乱跳/黑屏，就是"部分按键失灵"的根源）
+        val isGamepad = event.source and (android.view.InputDevice.SOURCE_GAMEPAD or
+                android.view.InputDevice.SOURCE_JOYSTICK) != 0
         return if (isGamepad && event.keyCode != KeyEvent.KEYCODE_UNKNOWN) true
         else super.dispatchKeyEvent(event)
     }
@@ -710,9 +1118,7 @@ class NativeGameActivity : AppCompatActivity() {
         // 若在此吞成游戏输入，面板里方向键完全失灵（街机金手指"无法聚焦"的根因）
         if (src == 0 || toolbarVisible || cheatPanelVisible) return super.onGenericMotionEvent(event)
 
-        val devId = event.deviceId
-        val player = getPlayerId(devId)
-
+        val player = getPlayerId(event.deviceId)
         var bits = 0
         val x = event.getAxisValue(MotionEvent.AXIS_X)
         val y = event.getAxisValue(MotionEvent.AXIS_Y)
@@ -723,6 +1129,11 @@ class NativeGameActivity : AppCompatActivity() {
         if (x > dead || hx > dead) bits = bits or (1 shl RetroCore.ID_RIGHT)
         if (y < -dead || hy < -dead) bits = bits or (1 shl RetroCore.ID_UP)
         if (y > dead || hy > dead) bits = bits or (1 shl RetroCore.ID_DOWN)
+        // 扳机：不少手柄把 L2/R2 报成 AXIS_BRAKE/AXIS_GAS 而不是按键码。
+        // 只认这两根标准扳机轴（Z/RZ 在部分手柄上是右摇杆，会误触发 R）。
+        val trigger = 0.75f
+        if (event.getAxisValue(MotionEvent.AXIS_BRAKE) > trigger) bits = bits or (1 shl RetroCore.ID_L)
+        if (event.getAxisValue(MotionEvent.AXIS_GAS) > trigger) bits = bits or (1 shl RetroCore.ID_R)
         if (bits != axisBits[player]) {
             axisBits[player] = bits
             pushBits(player)
@@ -731,20 +1142,38 @@ class NativeGameActivity : AppCompatActivity() {
     }
 
     // ── 生命周期 ───────────────────────────────────────────────────────
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 弹确认框/对话框会丢窗口焦点：此时按住的键收不到 UP，必须清掉，否则角色一直跑
+        if (!hasFocus) clearAllPad()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 切回来自动续玩：工具条是收起状态，玩家找不到"继续"，很容易以为卡死
+        if (core.running && paused) {
+            paused = false
+            core.setPaused(false)
+            binding.btnPause.text = getString(R.string.game_pause)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         clearAllPad()
+        handler.removeCallbacks(menuLongPressAction)
         if (core.running) {
             paused = true
             core.setPaused(true)
-            binding.btnPause.text = "继续"
+            binding.btnPause.text = getString(R.string.game_resume)
         }
     }
 
     override fun onDestroy() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
-        // 后台线程里拆核心：nativeStop 内部先落 SRAM，再 dlclose
+        runCatching { inputManager?.unregisterInputDeviceListener(deviceListener) }
+        // 后台线程里拆核心：nativeStop 内部先落 SRAM，join 仿真线程后再 dlclose
         val c = core
         Thread { c.stop() }.start()
         super.onDestroy()

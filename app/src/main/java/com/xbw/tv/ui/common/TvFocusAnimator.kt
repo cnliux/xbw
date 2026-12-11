@@ -17,16 +17,22 @@ object TvFocusAnimator {
     const val SCALE_FOCUSED = 1.08f
     const val SCALE_NORMAL = 1.0f
     private const val DURATION = 170L
+    private const val ELEVATION_FOCUSED = 22f
+    private const val ELEVATION_NORMAL = 3f
 
     /**
      * 给任意 View 装上标准 TV 焦点动效。
      * @param scaleFocused 焦点时缩放比
+     * @param liftToFront 是否把 view 抬到兄弟之上（并强制关父容器裁剪）。
+     *        RecyclerView 内部**必须传 false**：bringChildToFront 会打乱子 View
+     *        顺序，和 notifyItemChanged 一起用会把相邻行挪丢（实机复现）。
      * @param extra 焦点变化附加回调（如记住 focusedId），在同一监听里链式执行，
      *              避免调用方再 setOnFocusChangeListener 把动效监听覆盖掉。
      */
     fun attach(
         view: View,
         scaleFocused: Float = SCALE_FOCUSED,
+        liftToFront: Boolean = true,
         extra: ((Boolean) -> Unit)? = null
     ) {
         view.onFocusChangeListener = View.OnFocusChangeListener { v2, hasFocus ->
@@ -38,12 +44,14 @@ object TvFocusAnimator {
                 .setInterpolator(DecelerateInterpolator())
                 .withLayer()
                 .start()
-            v2.elevation = if (hasFocus) 22f else 3f
-            // 抬到兄弟之上，放大不被裁
-            (v2.parent as? ViewGroup)?.let { p ->
-                p.bringChildToFront(v2)
-                p.clipChildren = false
-                p.clipToPadding = false
+            v2.elevation = if (hasFocus) ELEVATION_FOCUSED else ELEVATION_NORMAL
+            if (liftToFront) {
+                // 抬到兄弟之上，放大不被裁
+                (v2.parent as? ViewGroup)?.let { p ->
+                    p.bringChildToFront(v2)
+                    p.clipChildren = false
+                    p.clipToPadding = false
+                }
             }
             extra?.invoke(hasFocus)
         }
@@ -54,7 +62,7 @@ object TvFocusAnimator {
         view.animate().cancel()
         view.scaleX = SCALE_NORMAL
         view.scaleY = SCALE_NORMAL
-        view.elevation = 3f
+        view.elevation = ELEVATION_NORMAL
     }
 
     /**

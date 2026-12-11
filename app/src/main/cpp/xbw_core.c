@@ -205,6 +205,9 @@ static volatile size_t g_audio_head, g_audio_tail;
 static jobject g_audio_track;             /* GlobalRef */
 static jmethodID g_write_mid;
 static jshortArray g_audio_jbuf;          /* GlobalRef 复用拷贝缓冲 */
+/* nativeStop 置位：让仿真线程停止往 AudioTrack 写，join 才能在一帧内返回。
+ * 否则它可能正卡在 WRITE_BLOCKING 里，join 无限等（音频 HAL 卡死时）。 */
+static volatile int g_audio_drain_stop;
 
 static void ring_write(const int16_t *src, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -420,13 +423,17 @@ static vslot g_vpool[VIDEO_SLOTS];
 static volatile int g_vhead, g_vtail, g_vdropped;
 static pthread_t g_render_thread;
 static volatile int g_render_run;
+/* 仿真线程句柄：nativeStop 必须真正 join 它再 dlclose。
+ * 旧代码 pthread_detach + nanosleep(150ms) 猜收尾时间，慢设备上（音频
+ * WRITE_BLOCKING 卡住）会提前 dlclose，线程在已释放的代码上执行 → SIGSEGV。 */
+static pthread_t g_emu_thread;
+static volatile int g_emu_thread_valid;
 
 static void vpool_free(void) {
     for (int i = 0; i < VIDEO_SLOTS; i++) { free(g_vpool[i].px); g_vpool[i].px = NULL; g_vpool[i].cap = 0; }
 }
 
 static void cb_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
-    if (g_reset_request) { g_reset_request = 0; core.reset(); }
     if (!data || !width || !height) return;
     int64_t t0 = now_ns();
 
@@ -500,6 +507,7 @@ static void *render_thread(void *arg) {
 static uint64_t g_samples_written;
 
 static void drain_audio(JNIEnv *env, int16_t *scratch, size_t scratch_n) {
+    if (g_audio_drain_stop) return;
     if (!env || !g_audio_track || !g_write_mid || !g_audio_jbuf) return;
     size_t n;
     /* 每帧最多排约 2 帧音频，避免积压后 WRITE_BLOCKING 卡死一整段 */
@@ -542,6 +550,17 @@ static void apply_cheats_if_dirty(void) {
     LOGI("cheats applied: %d", n);
 }
 
+/* 重置也要在仿真线程做：暂停时 retro_run 不跑，若是挂在视频回调里消费，
+ * 暂停中按"重置"就完全没反应（实机反馈）。放在循环顶部即可，暂停也生效。
+ * 重置会重建核心的内存读写处理器，所以顺手把金手指标脏，同帧重新下发。 */
+static void apply_reset_if_requested(void) {
+    if (!g_reset_request) return;
+    g_reset_request = 0;
+    if (!core.reset) return;
+    core.reset();
+    g_cheat_dirty = 1;
+}
+
 static void *emu_thread(void *arg) {
     (void)arg;
     JNIEnv *env = NULL;
@@ -557,6 +576,9 @@ static void *emu_thread(void *arg) {
     uint64_t stat_samples = 0;
 
     while (g_running) {
+        /* 重置 → 金手指：顺序不能反。先 reset 会把读处理器重建，
+         * 紧接着的 apply_cheats 才把已开启的码重新注册回去（同帧生效）。 */
+        apply_reset_if_requested();
         /* 金手指在暂停判定之前应用：暂停中开关金手指也要能立刻生效 */
         apply_cheats_if_dirty();
         if (g_paused) {
@@ -791,16 +813,17 @@ JNIEXPORT jboolean JNICALL Java_com_xbw_tv_core_RetroCore_nativeStart(JNIEnv *en
     (void)env; (void)cls;
     g_running = 1;
     g_paused = 0;
+    g_audio_drain_stop = 0;
     g_vhead = g_vtail = 0;
     g_vdropped = 0;
     g_render_run = 1;
     if (pthread_create(&g_render_thread, NULL, render_thread, NULL) != 0) g_render_run = 0;
-    pthread_t th;
-    if (pthread_create(&th, NULL, emu_thread, NULL) != 0) {
+    /* 不 detach：句柄留着，nativeStop 里 join 之后再 dlclose */
+    if (pthread_create(&g_emu_thread, NULL, emu_thread, NULL) != 0) {
         g_running = 0;
         return JNI_FALSE;
     }
-    pthread_detach(th);
+    g_emu_thread_valid = 1;
     load_sram_from_disk();
     return JNI_TRUE;
 }
@@ -973,8 +996,14 @@ JNIEXPORT void JNICALL Java_com_xbw_tv_core_RetroCore_nativeStop(JNIEnv *env, jc
     if (!g_running && !core.handle) return;
     save_sram_to_disk();
     g_running = 0;
-    struct timespec s = {0, 150 * 1000 * 1000};   /* 等仿真线程收尾 */
-    nanosleep(&s, NULL);
+    /* 先让音频写停手，再 join：仿真线程可能在 WRITE_BLOCKING 里等着，
+     * 置位后它最多再走完当前一帧就退出（原来的 150ms nanosleep 猜时间，
+     * 猜小了就 dlclose 正在执行的代码 → 退出偶发 SIGSEGV）。 */
+    g_audio_drain_stop = 1;
+    if (g_emu_thread_valid) {
+        pthread_join(g_emu_thread, NULL);
+        g_emu_thread_valid = 0;
+    }
     g_render_run = 0;
     pthread_join(g_render_thread, NULL);
     vpool_free();

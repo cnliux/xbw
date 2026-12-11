@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 原生核心游戏页：SurfaceView 全屏 + 底部工具条 + 加载层 -->
+<!-- 原生核心游戏页：SurfaceView 全屏 + 底部工具条 + 金手指面板 + 加载层 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -29,67 +29,83 @@
         android:textSize="13sp"
         android:visibility="gone" />
 
-    <!-- 底部工具条：暂停/重置/存档/读档/退出（手柄可聚焦，菜单键唤出） -->
-    <LinearLayout
+    <!-- 底部工具条：暂停/重置/存档/读档/金手指/收藏/退出
+         包一层 HorizontalScrollView：7 个按钮在低分辨率/大字号盒子上会超屏，
+         裁剪比换行更难发现；横向滚动并自动跟随焦点即可。 -->
+    <HorizontalScrollView
         android:id="@+id/toolbar"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom|center_horizontal"
+        android:layout_gravity="bottom"
         android:layout_marginBottom="18dp"
         android:background="#CC16161A"
-        android:orientation="horizontal"
-        android:padding="6dp"
+        android:clipChildren="false"
+        android:clipToPadding="false"
+        android:fillViewport="true"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:paddingHorizontal="24dp"
+        android:paddingVertical="6dp"
+        android:scrollbars="none"
         android:visibility="gone">
 
-        <Button
-            android:id="@+id/btn_pause"
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="暂停" />
+            android:layout_gravity="center_horizontal"
+            android:clipChildren="false"
+            android:orientation="horizontal">
 
-        <Button
-            android:id="@+id/btn_reset"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="重置" />
+            <Button
+                android:id="@+id/btn_pause"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_pause" />
 
-        <Button
-            android:id="@+id/btn_save_state"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="即时存档" />
+            <Button
+                android:id="@+id/btn_reset"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_reset" />
 
-        <Button
-            android:id="@+id/btn_load_state"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="即时读档" />
+            <Button
+                android:id="@+id/btn_save_state"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_save_state" />
 
-        <Button
-            android:id="@+id/btn_cheat"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="金手指" />
+            <Button
+                android:id="@+id/btn_load_state"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_load_state" />
 
-        <Button
-            android:id="@+id/btn_favorite"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="收藏" />
+            <Button
+                android:id="@+id/btn_cheat"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_cheat" />
 
-        <Button
-            android:id="@+id/btn_exit"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            style="@style/TVButton"
-            android:text="退出" />
-    </LinearLayout>
+            <Button
+                android:id="@+id/btn_favorite"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_favorite" />
+
+            <Button
+                android:id="@+id/btn_exit"
+                style="@style/TVButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_exit" />
+        </LinearLayout>
+    </HorizontalScrollView>
 
     <!-- 中央提示条（操作说明，几秒后自动隐藏） -->
     <TextView
@@ -101,16 +117,29 @@
         android:background="#99000000"
         android:paddingHorizontal="14dp"
         android:paddingVertical="6dp"
-        android:text="菜单键（Select/SELECT 或 MENU）呼出工具条"
+        android:text="@string/game_toolbar_hint"
         android:textColor="#AAFFFFFF"
         android:textSize="13sp" />
 
-    <!-- 金手指面板（FC=RAM 码，街机=选项环切；从工具条呼出，BACK/菜单键关闭） -->
+    <!-- 面板遮罩：纯半透明压暗，挡住触摸但不抢焦点 -->
+    <View
+        android:id="@+id/cheat_scrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#99000000"
+        android:clickable="true"
+        android:focusable="false"
+        android:visibility="gone" />
+
+    <!-- 金手指面板（FC=RAM 码开关，街机=选项环切；从工具条呼出，BACK/菜单键关闭）
+         宽度 match_parent + 左右留白，保证任何分辨率都不超屏；列表高度在代码里按
+         屏幕高度比例设置（低密度盒子固定 360dp 会压到屏幕外）。 -->
     <LinearLayout
         android:id="@+id/cheat_panel"
-        android:layout_width="620dp"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
+        android:layout_marginHorizontal="48dp"
         android:background="#F216161A"
         android:orientation="vertical"
         android:padding="20dp"
@@ -120,19 +149,37 @@
             android:id="@+id/cheat_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="金手指"
+            android:text="@string/game_cheat"
             android:textColor="#FFFFFFFF"
             android:textSize="18sp"
             android:textStyle="bold" />
 
         <TextView
+            android:id="@+id/cheat_subtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="#88FFFFFF"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/cheat_loading"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:padding="24dp"
+            android:text="@string/cheat_loading"
+            android:textColor="#AAFFFFFF"
+            android:textSize="15sp"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/cheat_empty"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
             android:gravity="center"
             android:padding="24dp"
-            android:text="该游戏还没有金手指"
+            android:text="@string/cheat_empty"
             android:textColor="#88FFFFFF"
             android:textSize="15sp"
             android:visibility="gone" />
@@ -142,16 +189,33 @@
             android:layout_width="match_parent"
             android:layout_height="360dp"
             android:layout_marginTop="12dp"
-            android:nextFocusDown="@id/btn_cheat_off_all" />
+            android:nextFocusDown="@id/btn_cheat_add" />
 
-        <Button
-            android:id="@+id/btn_cheat_off_all"
-            style="@style/TVButton"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:nextFocusUp="@id/cheat_list"
-            android:text="全部关闭" />
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btn_cheat_add"
+                style="@style/TVButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:nextFocusUp="@id/cheat_list"
+                android:text="@string/cheat_add_manual" />
+
+            <Button
+                android:id="@+id/btn_cheat_off_all"
+                style="@style/TVButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:nextFocusUp="@id/cheat_list"
+                android:text="@string/cheat_off_all" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 加载层 -->
@@ -173,7 +237,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="正在准备 ROM…"
+            android:text="@string/game_loading_rom"
             android:textColor="#AAFFFFFF"
             android:textSize="15sp" />
 

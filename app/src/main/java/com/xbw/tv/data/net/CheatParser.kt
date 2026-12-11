@@ -30,7 +30,16 @@ object CheatParser {
         /** 已展开的 libretro 码，如 "00B3:9A,00B4:9A" */
         val code: String,
         /** 站点原始段，如 "00B3-04-9A9A9A9A"（面板副标题/排错用） */
-        val raw: String
+        val raw: String,
+        /** 持久化身份：站点条目 = 原始段；手动码 = "m:" + 码；库条目 = "lib:" + 码（见 CheatStore） */
+        val key: String = raw,
+        /**
+         * 真正下发的码序列。站点/手动码是单条（= [code]）；GitHub 金手指库的
+         * `.cht` 一个条目常由多段组成（`A+B+C`，如"生命无限"同时写 3 个地址、
+         * MD 的 GG 码要连续 6 条），必须逐段 `retro_cheat_set`，核心不接受
+         * 跨格式的逗号拼接（GG 码尤其会整条失效）。
+         */
+        val codes: List<String> = listOf(code),
     )
 
     /** 防御异常响应：单条最多 64 字节、总计最多 200 条 */
@@ -45,18 +54,23 @@ object CheatParser {
         val out = ArrayList<Cheat>()
         for (entry in payload.trim().split(',')) {
             if (out.size >= MAX_CHEATS) break
-            parseEntry(entry.trim())?.let { out += it }
+            parseOne(entry)?.let { out += it }
         }
         return out
     }
 
-    /** 单段 `ADDR-TYPE-VAL$名称` → 展开后的 Cheat；不合法返回 null（跳过而不是整体失败） */
-    private fun parseEntry(entry: String): Cheat? {
-        if (entry.isEmpty()) return null
-        val sep = entry.indexOf('$')
-        val codePart = (if (sep >= 0) entry.substring(0, sep) else entry).trim()
+    /**
+     * 单段 `ADDR-TYPE-VAL$名称` → 展开后的 Cheat；不合法返回 null（跳过而不是整体失败）。
+     * 公开出来是为了"离线恢复"：本地持久化的是原始段，进游戏时不需要再联网，
+     * 直接 parseOne 就能还原成可下发的码。
+     */
+    fun parseOne(entry: String): Cheat? {
+        val text = entry.trim()
+        if (text.isEmpty()) return null
+        val sep = text.indexOf('$')
+        val codePart = (if (sep >= 0) text.substring(0, sep) else text).trim()
         // 名称只按第一个 $ 切：7A00-01-FF$1P$HP 的名称就是 "1P$HP"
-        val name = if (sep >= 0) entry.substring(sep + 1).trim() else ""
+        val name = if (sep >= 0) text.substring(sep + 1).trim() else ""
 
         val parts = codePart.split('-')
         if (parts.size < 2) return null
@@ -66,12 +80,22 @@ object CheatParser {
 
         val bytes = valHex.chunked(2)
         if (bytes.size > MAX_BYTES) return null
-        // FC 地址空间 0x0000-0xFFFF：越界整段丢弃（异常数据不如不要）
-        if (addr < 0 || addr + bytes.size > 0x10000) return null
+        // 只保留核心真能命中的地址段：FCEUmm 的 CheatRPtrs 仅对
+        // 0x0000-0x1FFF（2K 内置 RAM 及其镜像）与 0x6000-0x7FFF（卡带 WRAM）
+        // 装了读写处理器；0x4020-0x5FFF、0x8000-0xFFFF 写进去永远不会生效，
+        // 与其让玩家点了没反应，不如在解析阶段就丢掉。
+        if (!isMappedAddress(addr, bytes.size)) return null
 
         val libretro = bytes
-            .mapIndexed { i, b -> "%04X:%s".format(addr + i, b.uppercase()) }
+            .mapIndexed { i, b -> java.lang.String.format(java.util.Locale.ROOT, "%04X:%s", addr + i, b.uppercase()) }
             .joinToString(",")
-        return Cheat(name.ifBlank { codePart }, libretro, entry)
+        return Cheat(name.ifBlank { codePart }, libretro, text)
+    }
+
+    /** 核心有内存读/写处理器覆盖的地址窗口（FCEUmm） */
+    private fun isMappedAddress(addr: Int, len: Int): Boolean {
+        if (len <= 0) return false
+        val last = addr + len - 1
+        return (addr >= 0x0000 && last <= 0x1FFF) || (addr >= 0x6000 && last <= 0x7FFF)
     }
 }
