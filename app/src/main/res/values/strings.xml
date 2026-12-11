@@ -79,14 +79,6 @@
     <string name="toast_cleared_recent">最近玩过已清空</string>
     <string name="mapping_saved_hint">已保存 %1$s → 网页 %2$s</string>
     <string name="hotkey_saved">菜单键已设为 %1$s</string>
-    <string name="hotkey_capture_entry">按手柄/键盘任意键捕获…</string>
-    <string name="hotkey_preset_select">Select / Back（默认）</string>
-    <string name="hotkey_preset_menu">遥控器 MENU 键</string>
-    <string name="hotkey_preset_home">系统 HOME 键</string>
-    <string name="hotkey_preset_mode">手柄 MODE / Guide 键</string>
-    <string name="hotkey_home_warning">HOME 是系统键：绝大多数电视盒子由系统先拦截，App 根本收不到（按下去只会回桌面）。\n\n本 App 的做法：选了 HOME 之后，按下 HOME 再回到游戏时，工具条会自动展开，等于"HOME 呼出菜单"。\n\n想要立刻弹出，仍建议选「遥控器 MENU 键」或「手柄 MODE / Guide 键」。\n\n仍要设为 HOME 吗？</string>
-    <string name="hotkey_home_returned">已按 HOME，工具条自动展开：可存档/读档后退出，或继续游戏</string>
-    <string name="hotkey_home_still">仍要设为 HOME</string>
 
     <!-- 搜索 -->
     <string name="search_hint">输入游戏名，如：魂斗罗</string>

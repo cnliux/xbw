@@ -6,7 +6,6 @@ import android.hardware.input.InputManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -84,14 +83,8 @@ class NativeGameActivity : AppCompatActivity() {
         /** 手动金手指的持久化前缀（站点码直接存原始段，用来区分两者） */
         private const val MANUAL_PREFIX = "m:"
 
-        /** 菜单键同时是游戏键时，按住多久算"呼出菜单" */
-        private const val MENU_LONG_PRESS_MS = 550L
-
         /** 长按 START 的 repeat 计数阈值（START 是游戏键，不能单击就当菜单） */
         private const val START_LONG_PRESS_REPEAT = 8
-
-        /** 因 HOME/电源离开后，多久之内回来算"他想开菜单"（自动展开工具条） */
-        private const val HOME_RETURN_WINDOW_MS = 6000L
 
         /** GameButton → libretro JOYPAD 位（键名以 retro.h 1.10 为准） */
         private val RETRO_BIT: Map<GameButton, Int> = mapOf(
@@ -191,16 +184,6 @@ class NativeGameActivity : AppCompatActivity() {
 
     /** 每个玩家最终下发给 native 的位图（仅用于去重） */
     private val padBits = IntArray(MAX_PLAYER) { 0 }
-
-    /** 菜单键长按判定：短按下发游戏，长按呼出工具条 */
-    private var menuLongPressConsumed = false
-
-    /** 上一次"因 HOME/电源离开"的时刻；回来时用它判断是否自动展开工具条 */
-    private var homeKeyLeaveAt = 0L
-    private val menuLongPressAction = Runnable {
-        menuLongPressConsumed = true
-        showToolbar()
-    }
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {}
@@ -1044,8 +1027,7 @@ class NativeGameActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> return true
         }
         if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
-            // 长按刚把工具条唤出来，这一下松手不能又被当成"收起"
-            if (menuLongPressConsumed) menuLongPressConsumed = false else hideToolbar()
+            hideToolbar()
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -1082,52 +1064,33 @@ class NativeGameActivity : AppCompatActivity() {
             }
         }
         if (event.keyCode == KeySettings.menuHotkey && event.action == KeyEvent.ACTION_UP) {
-            if (menuLongPressConsumed) menuLongPressConsumed = false else hideCheatPanel()
+            hideCheatPanel()
             return true
         }
         return super.dispatchKeyEvent(event)
     }
 
-    /** 游戏模式：按键 → 玩家位图；菜单键短按下发、长按呼出工具条 */
+    /** 游戏模式：按键 → 玩家位图；菜单键 / 遥控器 MENU / 长按 START 单击即呼出工具条 */
     private fun onKeyInGame(event: KeyEvent): Boolean {
         val devId = event.deviceId
 
-        // 菜单热键如果同时也是游戏键（默认 SELECT 就是），短按必须照常下发给模拟器：
-        // 旧实现把它整键当菜单，NES 的 Select 功能键永远到不了核心（魂斗罗选双人等全废）。
-        if (event.keyCode == KeySettings.menuHotkey) {
-            val player = getPlayerId(devId)
-            val mapped = KeySettings.logicalOf(player, event.keyCode)
-            if (mapped != null) {
-                when (event.action) {
-                    KeyEvent.ACTION_DOWN -> {
-                        if (event.repeatCount == 0) {
-                            setDeviceButton(devId, mapped, true)
-                            pushBits(player)
-                            handler.postDelayed(menuLongPressAction, MENU_LONG_PRESS_MS)
-                        }
-                    }
-                    KeyEvent.ACTION_UP -> {
-                        handler.removeCallbacks(menuLongPressAction)
-                        setDeviceButton(devId, mapped, false)
-                        pushBits(player)
-                    }
-                }
-                return true
-            }
-            // 纯菜单键（设置里改成 MENU 等）：单击呼出
-            if (event.action == KeyEvent.ACTION_UP) showToolbar()
-            return true
-        }
-
-        if (event.keyCode == KeyEvent.KEYCODE_MENU) {
-            if (event.action == KeyEvent.ACTION_UP) showToolbar()
-            return true
-        }
-        // 长按 START 兜底呼出（START 是游戏键，不能单击就当菜单）
-        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START &&
-            event.repeatCount >= START_LONG_PRESS_REPEAT
+        // ★ 还原 v0.0.16 的呼出方案（用户明确要求）：菜单热键整键归工具条，
+        //   单击 UP 立刻呼出，**不再下发**给模拟器，也不要求长按。
+        //   v0.0.19 曾改成"菜单键若也是游戏键 → 短按下发、长按呼出"，实测手感更差：
+        //   玩家按了没反应（要按住 550ms），因此回退。
+        if (event.keyCode == KeySettings.menuHotkey ||
+            event.keyCode == KeyEvent.KEYCODE_MENU ||
+            (event.keyCode == KeyEvent.KEYCODE_BUTTON_START &&
+                event.repeatCount >= START_LONG_PRESS_REPEAT)
         ) {
-            if (event.action == KeyEvent.ACTION_DOWN) showToolbar()
+            if (event.action == KeyEvent.ACTION_UP) {
+                if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START) {
+                    // START 是游戏键：只有长按（repeat 够数）才算菜单
+                    if (event.repeatCount >= START_LONG_PRESS_REPEAT) showToolbar()
+                } else {
+                    showToolbar()
+                }
+            }
             return true
         }
 
@@ -1219,33 +1182,11 @@ class NativeGameActivity : AppCompatActivity() {
             core.setPaused(false)
             binding.btnPause.text = getString(R.string.game_pause)
         }
-        // 菜单键设成了 HOME/电源这类"系统先截走"的键 → 那一按永远到不了本 App。
-        // 兜底：刚因为它离开、又马上回来（多半就是想开菜单），直接把工具条摆出来。
-        if (homeKeyLeaveAt > 0 && core.running && !loadFailed &&
-            SystemClock.uptimeMillis() - homeKeyLeaveAt <= HOME_RETURN_WINDOW_MS &&
-            !toolbarVisible && !cheatPanelVisible
-        ) {
-            showToolbar()
-            Nav.toast(this, getString(R.string.hotkey_home_returned))
-        }
-        homeKeyLeaveAt = 0
-    }
-
-    /** HOME/电源由 WindowManager 先拦截，App 收不到；只有"离开后回来"能间接感知 */
-    private fun isUnreachableHotkey(keyCode: Int): Boolean =
-        keyCode == KeyEvent.KEYCODE_HOME || keyCode == KeyEvent.KEYCODE_POWER
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (isUnreachableHotkey(KeySettings.menuHotkey)) {
-            homeKeyLeaveAt = SystemClock.uptimeMillis()
-        }
     }
 
     override fun onPause() {
         super.onPause()
         clearAllPad()
-        handler.removeCallbacks(menuLongPressAction)
         if (core.running) {
             paused = true
             core.setPaused(true)

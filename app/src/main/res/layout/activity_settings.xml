@@ -30,18 +30,23 @@
             android:id="@+id/row_gamepad"
             style="@style/SettingItem">
 
+            <!-- 标签定宽：手柄名很长时不能把标题挤成竖排单字（"手/柄/连/接…"） -->
             <TextView
-                android:layout_width="0dp"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
+                android:minWidth="110dp"
                 android:text="@string/settings_gamepad"
                 android:textColor="@color/xbw_text_primary"
                 android:textSize="16sp" />
 
             <TextView
                 android:id="@+id/val_gamepad"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:gravity="end"
+                android:maxLines="2"
                 android:textColor="@color/xbw_text_secondary"
                 android:textSize="14sp" />
         </LinearLayout>

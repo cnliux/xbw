@@ -50,9 +50,7 @@ class SettingsActivity : AppCompatActivity() {
         gamepads = GamepadManager.get(this)
 
         binding.rowGamepad.setOnClickListener { gamepads.refresh(); refreshGamepad() }
-        binding.rowHotkey.setOnClickListener { pickHotkey() }
-        // 长按直接进捕获（老用户习惯的"点一下就按键"路径保留，不必先过一层弹窗）
-        binding.rowHotkey.setOnLongClickListener { startHotkeyCapture(); true }
+        binding.rowHotkey.setOnClickListener { startHotkeyCapture() }
         binding.rowMapping.setOnClickListener {
             startActivity(Intent(this, KeyMappingActivity::class.java))
         }
@@ -150,57 +148,11 @@ class SettingsActivity : AppCompatActivity() {
     // 菜单热键捕获：进入捕获模式后，onKeyDown 抓第一个非 BACK 的物理键
     // ------------------------------------------------------------------
 
-    // ------------------------------------------------------------------
-    // 菜单热键：优先给"预设列表"，其次才是"按任意键捕获"
-    //   —— HOME / MENU 这类遥控器键在很多盒子上会被系统先截走，
-    //      捕获模式里根本收不到；用列表点选才能可靠落库。
-    // ------------------------------------------------------------------
-
-    private fun pickHotkey() {
-        val labels = arrayOf(
-            getString(R.string.hotkey_capture_entry),
-            getString(R.string.hotkey_preset_select),
-            getString(R.string.hotkey_preset_menu),
-            getString(R.string.hotkey_preset_home),
-            getString(R.string.hotkey_preset_mode)
-        )
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle(getString(R.string.settings_menu_key))
-            .setItems(labels) { _, which ->
-                when (which) {
-                    0 -> startHotkeyCapture()
-                    1 -> saveHotkey(KeyEvent.KEYCODE_BUTTON_SELECT)
-                    2 -> saveHotkey(KeyEvent.KEYCODE_MENU)
-                    3 -> confirmHomeHotkey()
-                    4 -> saveHotkey(KeyEvent.KEYCODE_BUTTON_MODE)
-                }
-            }
-            .show()
-    }
-
-    /** HOME 是系统键：绝大多数 ROM 由 WindowManager 先截走，App 收不到，选了也只能退到桌面 */
-    private fun confirmHomeHotkey() {
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle(getString(R.string.settings_menu_key))
-            .setMessage(getString(R.string.hotkey_home_warning))
-            .setPositiveButton(getString(R.string.hotkey_home_still)) { _, _ ->
-                saveHotkey(KeyEvent.KEYCODE_HOME)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun saveHotkey(keyCode: Int) {
-        KeySettings.setMenuHotkey(keyCode)
-        Nav.toast(this, getString(R.string.hotkey_saved, KeySettings.describeKeyCode(keyCode)))
-        refreshStatic()
-    }
-
     private fun startHotkeyCapture() {
         capturingHotkey = true
         hotkeyArmedAt = SystemClock.uptimeMillis() + 280
         binding.hotkeyCaptureHint.visibility = View.VISIBLE
-        binding.hotkeyCaptureHint.text = "请按下菜单键（USB 手柄/键盘均可，BACK 取消）；HOME/MENU 若没反应说明被系统截走，请用列表选"
+        binding.hotkeyCaptureHint.text = "请按下菜单键（USB 手柄/键盘两种模式均可，BACK 取消）"
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
