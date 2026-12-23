@@ -23,6 +23,7 @@ import com.xbw.tv.databinding.ActivityLobbyBinding
 import com.xbw.tv.ui.common.Nav
 import com.xbw.tv.ui.search.SearchActivity
 import com.xbw.tv.ui.settings.SettingsActivity
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,14 +68,14 @@ class LobbyActivity : AppCompatActivity() {
         // GitHub 镜像测速：BIOS/金手指竞速下载共用（无论 BIOS 是否已就位都要测，
         // 金手指 ini 每次进新街机都可能用到）。后台跑，不阻塞启动
         lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { com.xbw.tv.data.net.CdnPicker.warmup() }
+            runSuspendCatching { com.xbw.tv.data.net.CdnPicker.warmup() }
         }
         if (biosPrewarmStarted) return
         if (RomProvider.pendingPrewarmBios(applicationContext).isEmpty()) return
         biosPrewarmStarted = true
         Toast.makeText(this, "正在后台准备街机 BIOS…", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            val ok = runCatching { RomProvider.prewarmBios(applicationContext) }
+            val ok = runSuspendCatching { RomProvider.prewarmBios(applicationContext) }
                 .getOrDefault(false)
             withContext(Dispatchers.Main) {
                 Toast.makeText(

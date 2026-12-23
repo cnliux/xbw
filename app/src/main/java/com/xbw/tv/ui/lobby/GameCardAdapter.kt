@@ -30,12 +30,14 @@ class GameCardAdapter(
     /** 焦点恢复用：切分类/刷新后把焦点还给上次的 id */
     var focusedId: String? = null
 
-    /** 收藏 id 集合：大厅观察 Repository.favoriteIds 赋值，全量刷新角标 */
+    /** 收藏 id 集合：大厅观察 Repository.favoriteIds 赋值，只刷 ★ 角标 */
     var favoriteIds: Set<String> = emptySet()
         set(value) {
-            if (field == value) return   // 收藏集合没变就别全量 notify（焦点会丢）
+            if (field == value) return   // 收藏集合没变就别刷新（焦点会丢）
             field = value
-            notifyDataSetChanged()
+            // 定向刷新：notifyDataSetChanged 会重建整表、把 TV 焦点打丢，
+            // payload 刷新只重绑 ★ 角标（itemAnimator 已关，不会和焦点缩放打架）
+            if (itemCount > 0) notifyItemRangeChanged(0, itemCount, PAYLOAD_FAVORITE)
         }
 
     /** 供 Activity 按焦点位置取条目（ListAdapter.getItem 是 protected） */
@@ -49,6 +51,15 @@ class GameCardAdapter(
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         holder.bind(getItem(position))
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+        // 收藏变化只动角标，其余字段不重绑（省掉封面/标题的重复设置）
+        if (payloads.isNotEmpty() && payloads.all { it == PAYLOAD_FAVORITE }) {
+            holder.bindFavorite(getItem(position))
+            return
+        }
+        super.onBindViewHolder(holder, position, payloads)
     }
 
     inner class VH(view: View) : RecyclerView.ViewHolder(view) {
@@ -87,7 +98,7 @@ class GameCardAdapter(
             } else {
                 tag.visibility = View.GONE
             }
-            star.visibility = if (item.id in favoriteIds) View.VISIBLE else View.GONE
+            bindFavorite(item)
             // 封面：站点 https 直链；失败/为空回落到占位手柄图
             if (item.coverUrl != null) {
                 Glide.with(cover)
@@ -103,9 +114,17 @@ class GameCardAdapter(
             }
             TvFocusAnimator.reset(root)
         }
+
+        /** 只刷新收藏角标（收藏集合变化时走 payload 绑定） */
+        fun bindFavorite(item: GameItem) {
+            star.visibility = if (item.id in favoriteIds) View.VISIBLE else View.GONE
+        }
     }
 
     companion object {
+        /** 收藏角标定向刷新载荷 */
+        private const val PAYLOAD_FAVORITE = "favorite"
+
         private val DIFF = object : DiffUtil.ItemCallback<GameItem>() {
             override fun areItemsTheSame(a: GameItem, b: GameItem) = a.id == b.id
             // GameItem.equals 只比 id/playUrl，封面预取回来后 coverUrl 变了却不会重绑，

@@ -13,6 +13,7 @@ import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.net.YikmParser
 import com.xbw.tv.data.plugin.PluginRepository
 import com.xbw.tv.data.repo.GameRepository
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -110,7 +111,7 @@ class LobbyViewModel(
         when (category) {
             is LobbyCategory.BuiltIn ->
                 repo.peekCache(category.category, page)
-                    ?: runCatching { repo.cachedList(category.category, page) }.getOrNull()
+                    ?: runSuspendCatching { repo.cachedList(category.category, page) }.getOrNull()
             is LobbyCategory.Plugin -> repo.peekPluginCache(category.source.id, page)
         }
 
@@ -143,7 +144,8 @@ class LobbyViewModel(
                 State.Refreshing((_state.value as State.Content).items)
             else State.Loading
 
-            runCatching { fetchFor(category, target) }
+            // 取消安全：切分类会 cancel 本 job，CancellationException 不能被当成加载失败
+            runSuspendCatching { fetchFor(category, target) }
                 .onSuccess { r ->
                     _state.value = State.Content(r.items, false, r.page, r.maxPage, r.warnings, r.fetchedAt)
                 }
@@ -196,7 +198,7 @@ class LobbyViewModel(
             }
 
             // 2) 联网抓该页并整页替换
-            runCatching { fetchFor(cat, target) }
+            runSuspendCatching { fetchFor(cat, target) }
                 .onSuccess { r ->
                     _state.value = State.Content(r.items, false, r.page, r.maxPage, r.warnings, r.fetchedAt)
                 }
@@ -226,7 +228,7 @@ class LobbyViewModel(
     fun loadHomeSections() {
         if (_homeSections.value != null) return
         viewModelScope.launch {
-            runCatching { repo.fetchHomeSections() }
+            runSuspendCatching { repo.fetchHomeSections() }
                 .onSuccess { _homeSections.value = it }
                 .onFailure { android.util.Log.w("LobbyViewModel", "home sections failed", it) }
         }

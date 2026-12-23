@@ -15,6 +15,7 @@ import com.xbw.tv.data.repo.GameRepository
 import com.xbw.tv.databinding.ActivitySearchBinding
 import com.xbw.tv.ui.common.Nav
 import com.xbw.tv.ui.lobby.GameCardAdapter
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,16 +58,11 @@ class SearchActivity : AppCompatActivity() {
                 doSearch(); true
             } else false
         }
-        // 手柄 B = 返回，不让系统抢焦点
-        binding.etKeyword.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_B && event.action == KeyEvent.ACTION_UP) {
-                finish(); true
-            } else false
-        }
         binding.btnDoSearch.setOnClickListener { doSearch() }
 
         buildKeyboard()
-        // 点搜索框/按确认 → 内置键盘获焦（TV 上系统 IME 仅作中文输入的备选入口）
+        // 点搜索框/按确认 → 内置键盘获焦（TV 上系统 IME 仅作中文输入的备选入口）。
+        // 键盘监听只挂一处：setOnKeyListener 是替换语义，挂两处前一处会被覆盖。
         binding.etKeyword.setOnClickListener { focusKeyboard() }
         binding.etKeyword.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BUTTON_B && event.action == KeyEvent.ACTION_UP) {
@@ -193,20 +189,20 @@ class SearchActivity : AppCompatActivity() {
         searchJob = lifecycleScope.launch {
             val repo = XbwApplication.repository(application)
             // 先出结果：官方站 + 本地已缓存的插件 gamelist（不联网，秒回）
-            runCatching { repo.searchEx(kw) }
+            runSuspendCatching { repo.searchEx(kw) }
                 .onSuccess { render(it, kw) }
                 .onFailure { e -> renderError(e) }
             // 后台补拉还没缓存过的第三方源（联网，不阻塞本次结果）；补到了就静默重搜一次，
             // 这样"新加的源 / 从没进过的分类"在第一次搜索后也能被搜到
             launch(Dispatchers.IO) warm@ {
-                val warmed = runCatching { repo.warmPluginSources(application) }.getOrDefault(false)
+                val warmed = runSuspendCatching { repo.warmPluginSources(application) }.getOrDefault(false)
                 if (!warmed) return@warm
                 // 用户已经改了关键词 / 任务已取消就别覆盖当前结果
                 val stillSame = withContext(Dispatchers.Main) {
                     searchJob?.isActive == true && binding.etKeyword.text.toString().trim() == kw
                 }
                 if (!stillSame) return@warm
-                runCatching { repo.searchEx(kw) }
+                runSuspendCatching { repo.searchEx(kw) }
                     .onSuccess { r ->
                         if (r.items.isNotEmpty()) withContext(Dispatchers.Main) {
                             // 二次搜索可能耗时，渲染前再确认一次关键词没变

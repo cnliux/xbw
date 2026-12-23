@@ -131,6 +131,22 @@ static char **g_cheat_codes;          /* 每条已展开的 libretro 码，strdu
 static int g_cheat_count;
 static volatile int g_cheat_dirty;
 
+/* ── 即时存档/读档请求队列 ────────────────────────────────────────
+ * retro_serialize / retro_unserialize 会遍历或重建核心内部状态，
+ * 必须和 retro_run 串行：UI 线程直接调用会和仿真线程抢同一份状态
+ * （实测表现为存档偶发损坏、读档后画面卡死或崩溃）。
+ * 这里把请求投给仿真线程执行，调用线程持锁等待；2 秒内没人接手就撤回
+ * （此时仿真线程还没开始处理，缓冲区仍由调用方释放，不会 UAF）。 */
+static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_state_cond = PTHREAD_COND_INITIALIZER;
+static volatile int g_state_req;     /* 0=空闲 1=存档 2=读档 */
+static int g_state_done;
+static int g_state_ok;
+static void *g_state_out;            /* 存档输出缓冲：请求期间归仿真线程写 */
+static size_t g_state_out_cap;
+static const void *g_state_in;       /* 读档输入缓冲：调用方在等待期间保持有效 */
+static size_t g_state_in_len;
+
 /* ── core options（街机金手指走这条管线）──────────────────────────
  * FBNeo 的金手指不是 retro_cheat_set（它是空函数），而是把 cheat ini
  * 转成 core options 下发（key=fbneo-cheat-N-<drv>-<名称>），前端保存
@@ -607,6 +623,79 @@ static void apply_cheats_if_dirty(void) {
     LOGI("cheats applied: %d", n);
 }
 
+/* 仿真线程侧：执行一次待处理的存档/读档请求 */
+static void serve_state_request(void) {
+    if (!ATOMIC_LOAD(g_state_req)) return;
+    pthread_mutex_lock(&g_state_lock);
+    int req = g_state_req;
+    if (req == 0) {
+        pthread_mutex_unlock(&g_state_lock);
+        return;
+    }
+    bool ok = false;
+    if (req == 1) {
+        if (core.serialize && g_state_out && g_state_out_cap > 0)
+            ok = core.serialize(g_state_out, g_state_out_cap);
+    } else if (req == 2) {
+        if (core.unserialize && g_state_in && g_state_in_len > 0)
+            ok = core.unserialize(g_state_in, g_state_in_len);
+        if (ok) g_cheat_dirty = 1;   /* 读档重建 RAM 读处理器：金手指整表重放 */
+    }
+    g_state_ok = ok;
+    g_state_req = 0;
+    g_state_done = 1;
+    pthread_cond_broadcast(&g_state_cond);
+    pthread_mutex_unlock(&g_state_lock);
+}
+
+/* 调用方侧：投递请求并等待结果（最多 2 秒）。返回是否成功。 */
+static bool run_on_emu_thread(int req, void *out, size_t out_cap,
+                              const void *in, size_t in_len) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+
+    pthread_mutex_lock(&g_state_lock);
+    g_state_out = out;
+    g_state_out_cap = out_cap;
+    g_state_in = in;
+    g_state_in_len = in_len;
+    g_state_done = 0;
+    g_state_ok = 0;
+    ATOMIC_STORE(g_state_req, req);
+
+    int rc = 0;
+    while (!g_state_done && rc == 0)
+        rc = pthread_cond_timedwait(&g_state_cond, &g_state_lock, &deadline);
+
+    bool ok = g_state_done && g_state_ok;
+    if (!g_state_done) {
+        /* 仿真线程没接手（未启动/已退出/长时间阻塞）：撤回请求，缓冲仍归调用方 */
+        ATOMIC_STORE(g_state_req, 0);
+    }
+    g_state_out = NULL;
+    g_state_out_cap = 0;
+    g_state_in = NULL;
+    g_state_in_len = 0;
+    g_state_done = 0;
+    g_state_ok = 0;
+    pthread_mutex_unlock(&g_state_lock);
+    return ok;
+}
+
+/* 收尾时清理队列状态（调用点保证仿真线程已 join，不会再有消费者） */
+static void reset_state_queue(void) {
+    pthread_mutex_lock(&g_state_lock);
+    ATOMIC_STORE(g_state_req, 0);
+    g_state_out = NULL;
+    g_state_out_cap = 0;
+    g_state_in = NULL;
+    g_state_in_len = 0;
+    g_state_done = 0;
+    g_state_ok = 0;
+    pthread_mutex_unlock(&g_state_lock);
+}
+
 static void *emu_thread(void *arg) {
     (void)arg;
     JNIEnv *env = NULL;
@@ -631,6 +720,8 @@ static void *emu_thread(void *arg) {
     while (ATOMIC_LOAD(g_running)) {
         /* 金手指在暂停判定之前应用：暂停中开关金手指也要能立刻生效 */
         apply_cheats_if_dirty();
+        /* 存档/读档同样不受暂停影响：暂停中也能存档，存完可继续玩 */
+        serve_state_request();
         if (ATOMIC_LOAD(g_reset_request)) {
             ATOMIC_STORE(g_reset_request, 0);
             if (core.reset) core.reset();   /* 不能在 video_refresh 回调里重入核心 */
@@ -763,6 +854,8 @@ static void release_session(JNIEnv *env, bool save_sram) {
         pthread_join(g_emu_thread, NULL);
         g_emu_started = 0;
     }
+    /* 仿真线程已退出：清掉可能残留的存档/读档请求，避免下一个会话误执行 */
+    reset_state_queue();
     if (save_sram && g_core_inited) save_sram_to_disk();
 
     ATOMIC_STORE(g_render_run, 0);
@@ -1001,13 +1094,23 @@ JNIEXPORT jbyteArray JNICALL Java_com_xbw_tv_core_RetroCore_nativeSaveState(JNIE
     if (!sz) return NULL;
     void *buf = malloc(sz);
     if (!buf) return NULL;
-    jbyteArray out = NULL;
-    /* libretro 原型是 retro_serialize(void *data, size_t len)：
-     * 少传 len 时 x1 是脏寄存器，FCEUmm 会直接拒绝，别的核可能越界写。 */
-    if (core.serialize(buf, sz)) {
-        out = (*env)->NewByteArray(env, (jsize)sz);
-        if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)sz, (jbyte *)buf);
+    bool ok;
+    if (ATOMIC_LOAD(g_running) && g_emu_started) {
+        /* 仿真线程在跑：serialize 只能由它调用（和 retro_run 串行，否则状态被抢坏） */
+        ok = run_on_emu_thread(1, buf, sz, NULL, 0);
+    } else {
+        /* 仿真线程未启动：当前线程独占核心，直接序列化 */
+        ok = core.serialize(buf, sz);
     }
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    /* libretro 原型是 retro_serialize(void *data, size_t len)：
+     * 少传 len 时 x1 是脏寄存器，FCEUmm 会直接拒绝，别的核可能越界写。
+     * 结果拷进 Java 字节数组；loadState 按同一长度校验。 */
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)sz);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)sz, (jbyte *)buf);
     free(buf);
     return out;
 }
@@ -1017,9 +1120,17 @@ Java_com_xbw_tv_core_RetroCore_nativeLoadState(JNIEnv *env, jclass cls, jbyteArr
     (void)cls;
     if (!core.unserialize || !data) return JNI_FALSE;
     jsize n = (*env)->GetArrayLength(env, data);
+    if (n <= 0) return JNI_FALSE;
     jbyte *p = (*env)->GetByteArrayElements(env, data, NULL);
     if (!p) return JNI_FALSE;
-    bool ok = core.unserialize(p, (size_t)n);
+    bool ok;
+    if (ATOMIC_LOAD(g_running) && g_emu_started) {
+        /* 同存档：unserialize 也交给仿真线程，这里等它让出一帧（上限 2 秒） */
+        ok = run_on_emu_thread(2, NULL, 0, p, (size_t)n);
+    } else {
+        ok = core.unserialize(p, (size_t)n);
+        if (ok) g_cheat_dirty = 1;
+    }
     (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
     return ok ? JNI_TRUE : JNI_FALSE;
 }

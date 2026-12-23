@@ -86,6 +86,9 @@ class NativeGameActivity : AppCompatActivity() {
         /** 长按 START 的 repeat 计数阈值（START 是游戏键，不能单击就当菜单） */
         private const val START_LONG_PRESS_REPEAT = 8
 
+        /** 首次进入的操作提示条自动隐藏时间 */
+        private const val HINT_BAR_MS = 6000L
+
         /** GameButton → libretro JOYPAD 位（键名以 retro.h 1.10 为准） */
         private val RETRO_BIT: Map<GameButton, Int> = mapOf(
             GameButton.B to RetroCore.ID_B,          // NES B 键
@@ -193,6 +196,9 @@ class NativeGameActivity : AppCompatActivity() {
 
     private val stateFile: File by lazy { File(filesDir, "roms/$gameId/quick.state") }
 
+    /** 操作提示条自动隐藏；onDestroy 要移除，避免页面销毁后回调还去碰 View */
+    private val hideHintBar = Runnable { binding.hintBar.visibility = View.GONE }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -230,7 +236,7 @@ class NativeGameActivity : AppCompatActivity() {
         wireToolbar()
         wireCheatPanel()
         applyPanelSizes()
-        binding.hintBar.postDelayed({ binding.hintBar.visibility = View.GONE }, 6000)
+        binding.hintBar.postDelayed(hideHintBar, HINT_BAR_MS)
 
         registerDeviceListener()
 
@@ -252,17 +258,25 @@ class NativeGameActivity : AppCompatActivity() {
                 // U盘本地 ROM：直接进核心，不下载也不抓 play 页；
                 // 第三方插件源带直链 ROM：走 prepareDirect，别去抓 yikm play 页；
                 // 候选列表优先（逐个试到真文件），老的单个直链兜底
-                when {
-                    localRomPath != null -> RomProvider.prepareLocal(
-                        this@NativeGameActivity, gameId, File(localRomPath!!), directPlatform
-                    )
-                    directRomUrls.isNotEmpty() -> RomProvider.prepareDirect(
-                        this@NativeGameActivity, gameId, directRomUrls, directPlatform, directCookie, directRomName, onProgress
-                    )
-                    directRomUrl != null -> RomProvider.prepareDirect(
-                        this@NativeGameActivity, gameId, listOf(directRomUrl!!), directPlatform, directCookie, directRomName, onProgress
-                    )
-                    else -> RomProvider.prepare(this@NativeGameActivity, gameId, onProgress)
+                try {
+                    when {
+                        localRomPath != null -> RomProvider.prepareLocal(
+                            this@NativeGameActivity, gameId, File(localRomPath!!), directPlatform
+                        )
+                        directRomUrls.isNotEmpty() -> RomProvider.prepareDirect(
+                            this@NativeGameActivity, gameId, directRomUrls, directPlatform, directCookie, directRomName, onProgress
+                        )
+                        directRomUrl != null -> RomProvider.prepareDirect(
+                            this@NativeGameActivity, gameId, listOf(directRomUrl!!), directPlatform, directCookie, directRomName, onProgress
+                        )
+                        else -> RomProvider.prepare(this@NativeGameActivity, gameId, onProgress)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 磁盘满/权限/解析异常等不再直接崩掉游戏页：转成可提示的失败态
+                    Log.w("NativeGame", "prepare rom failed id=$gameId", e)
+                    RomProvider.RomResult.Failed("准备 ROM 失败：${e.message ?: e.javaClass.simpleName}")
                 }
             }
             // 分三类提示：没核心 / 下载或站点失败（可重试）/ 真加载失败
@@ -368,7 +382,7 @@ class NativeGameActivity : AppCompatActivity() {
     /** ROM 下载进度（主线程调用）：total>0 显示百分比进度条，否则只显示已下大小 */
     private var lastProgressAt = 0L
     private fun showRomProgress(done: Long, total: Long) {
-        if (loadFailed) return
+        if (loadFailed || stopped || isFinishing) return
         val now = System.currentTimeMillis()
         val finished = total > 0 && done >= total
         if (!finished && now - lastProgressAt < 100) return
@@ -406,21 +420,33 @@ class NativeGameActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 即时存档。native 的 serialize 必须由仿真线程执行（和 retro_run 串行），
+     * 调用会等它让出一帧（上限约 2 秒），所以放到 IO 线程，别卡住 UI。
+     */
     private fun saveQuickState() {
-        val bytes = core.saveState()
-        if (bytes == null) {
-            toast(getString(R.string.game_state_save_failed))
+        if (!core.running) {
+            toast(getString(R.string.game_core_not_running))
             return
         }
-        // U盘进游戏时 roms/<id>/ 可能还不存在，直接 writeBytes 会抛 IOException 把页面崩掉
-        val ok = runCatching {
-            stateFile.parentFile?.mkdirs()
-            stateFile.writeBytes(bytes)
-        }.isSuccess
-        toast(
-            if (ok) getString(R.string.game_state_saved_fmt, bytes.size / 1024)
-            else getString(R.string.game_state_save_failed)
-        )
+        lifecycleScope.launch {
+            val bytes = withContext(Dispatchers.IO) { core.saveState() }
+            if (bytes == null) {
+                toast(getString(R.string.game_state_save_failed))
+                return@launch
+            }
+            // U盘进游戏时 roms/<id>/ 可能还不存在，直接 writeBytes 会抛 IOException 把页面崩掉
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    stateFile.parentFile?.mkdirs()
+                    stateFile.writeBytes(bytes)
+                }.isSuccess
+            }
+            toast(
+                if (ok) getString(R.string.game_state_saved_fmt, bytes.size / 1024)
+                else getString(R.string.game_state_save_failed)
+            )
+        }
     }
 
     private fun loadQuickState() {
@@ -432,8 +458,13 @@ class NativeGameActivity : AppCompatActivity() {
             toast(getString(R.string.game_core_not_running))
             return
         }
-        val ok = runCatching { core.loadState(stateFile.readBytes()) }.getOrDefault(false)
-        toast(getString(if (ok) R.string.game_state_saved else R.string.game_state_load_failed))
+        // 同存档：unserialize 也走仿真线程，读盘 + 等待都在 IO 线程完成
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { core.loadState(stateFile.readBytes()) }.getOrDefault(false)
+            }
+            toast(getString(if (ok) R.string.game_state_saved else R.string.game_state_load_failed))
+        }
     }
 
     private fun toggleFavorite() {
@@ -1197,15 +1228,17 @@ class NativeGameActivity : AppCompatActivity() {
     override fun onDestroy() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
+        binding.hintBar.removeCallbacks(hideHintBar)
         runCatching { inputManager?.unregisterInputDeviceListener(deviceListener) }
         // 关键：等加载流水线（含 IO 里的 loadCore/start）彻底结束后再 stop，
         // 否则 nativeStop 的 dlclose 会和正在跑的 retro_run / load_game 并发 → UAF 崩溃。
         val job = loadJob
         val c = core
-        Thread {
+        Thread({
             runCatching { runBlocking { job?.join() } }
-            c.stop()   // nativeStop 内部先落 SRAM，再 join 线程、dlclose
-        }.start()
+            // 收尾线程里异常必须自己兜住：裸抛会走默认 UncaughtHandler 直接崩进程
+            runCatching { c.stop() }   // nativeStop 内部先落 SRAM，再 join 线程、dlclose
+        }, "XbwCoreStop").start()
         super.onDestroy()
     }
 }

@@ -218,8 +218,11 @@ class RetroCore {
     }
 
     private fun release() {
+        // 先摘引用再释放：重复 stop()/startAudio() 时不会对已 release 的 AudioTrack 再 stop
+        val track = audioTrack
+        audioTrack = null
         try {
-            audioTrack?.let { it.stop(); it.release() }
+            track?.let { it.stop(); it.release() }
         } catch (ignore: Exception) {
         }
     }

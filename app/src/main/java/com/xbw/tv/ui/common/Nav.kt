@@ -12,6 +12,7 @@ import com.xbw.tv.data.model.GameItem
 import com.xbw.tv.data.plugin.PluginRepository
 import com.xbw.tv.ui.game.NativeGameActivity
 import com.xbw.tv.ui.game.VideoGameActivity
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -73,7 +74,7 @@ object Nav {
             return
         }
         activity.lifecycleScope.launch {
-            val entry = runCatching {
+            val entry = runSuspendCatching {
                 com.xbw.tv.data.usb.UsbScanner.items(activity.applicationContext)
                     .firstOrNull { it.id == item.id }
             }.getOrNull()

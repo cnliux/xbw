@@ -20,6 +20,7 @@ import com.xbw.tv.data.plugin.PluginRepository
 import com.xbw.tv.data.plugin.PluginSource
 import com.xbw.tv.data.search.Pinyin
 import com.xbw.tv.data.usb.UsbScanner
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -51,7 +52,7 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
         /** 单次搜索最多现查多少个未知的 play 页（再多是"过滤掉"不如"先显示"） */
         private const val MAX_PLATFORM_PROBE = 24
 
-/** play 页并发探测数（站点会限流，不能一把梭） */
+        /** play 页并发探测数（站点会限流，不能一把梭） */
         private const val PROBE_CONCURRENCY = 4
 
         /** 第三方源在"伪装分页"时每页给多少条（与站点每页 20 条一致） */
@@ -132,7 +133,7 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
         page: Int,
         force: Boolean = true
     ): LoadResult {
-if (!category.fetchable) {
+        if (!category.fetchable) {
             // FAVORITE / RECENT 分类：本地数据；USB：本地扫描。第三方源不在
             // 这个分支里 —— 大厅传的是 LobbyCategory.Plugin，走 [fetchPlugin]。
             if (category == GameCategory.USB) return loadUsb(page, force)
@@ -189,7 +190,7 @@ if (!category.fetchable) {
             if (page > maxPage) throw EmptySiteException("第 $page 页超出范围")
             val items = all.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE)
             // 封面预取：失败也不影响本页展示（占位图兜底）
-            val withCovers = runCatching { PluginRepository.prefetchCovers(ctx, items) }
+            val withCovers = runSuspendCatching { PluginRepository.prefetchCovers(ctx, items) }
                 .getOrElse { Log.w(TAG, "cover prefetch skipped: ${it.message}"); items }
             memory.put(key, withCovers)
             LoadResult(withCovers, false, page, maxPage, emptyList(), System.currentTimeMillis())
@@ -216,7 +217,7 @@ if (!category.fetchable) {
         if (!force) memory.get(key)?.let { return LoadResult(it, true, page, page + 1) }
         return lockFor(key).withLock {
             if (!force) memory.get(key)?.let { return@withLock LoadResult(it, true, page, page + 1) }
-            val all = runCatching { UsbScanner.items(ctx, force = force) }.getOrElse {
+            val all = runSuspendCatching { UsbScanner.items(ctx, force = force) }.getOrElse {
                 Log.w(TAG, "usb scan failed: ${it.message}")
                 emptyList()
             }
@@ -281,7 +282,7 @@ if (!category.fetchable) {
         val isAscii = kw.all { it.code < 128 }
         val (officialItems, officialCats) =
             if (isAscii) officialInitialsMatches(kw) else emptyList<GameItem>() to emptyMap()
-        val server = runCatching { search(kw) }
+        val server = runSuspendCatching { search(kw) }
         val serverItems = server.getOrNull()?.items ?: emptyList()
         // 任一路有结果就成立：官方站失败时不整体抛错
         if (server.isFailure && pluginItems.isEmpty() && officialItems.isEmpty()) {
@@ -440,7 +441,7 @@ if (!category.fetchable) {
     private suspend fun pluginMatches(kw: String): List<GameItem> {
         val ctx = app ?: return emptyList()
         val q = kw.lowercase()
-        return runCatching { PluginRepository.searchCorpus(ctx) }
+        return runSuspendCatching { PluginRepository.searchCorpus(ctx) }
             .getOrElse { emptyList() }
             .filter { item ->
                 item.name.lowercase().contains(q) ||

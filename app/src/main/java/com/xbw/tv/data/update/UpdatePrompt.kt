@@ -80,8 +80,7 @@ object UpdatePrompt {
         val notes = info.notes.ifBlank { activity.getString(R.string.update_notes_empty) }
         val size = if (info.sizeBytes > 0) formatSize(info.sizeBytes) else "—"
         val body = activity.getString(
-            R.string.update_available_body, info.versionCode,
-            UpdateChecker.currentVersion, notes, size
+            R.string.update_available_body, UpdateChecker.currentVersion, notes, size
         )
         AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.update_available_title, info.versionCode))
