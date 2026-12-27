@@ -21,4 +21,6 @@ target_compile_options(xbwcore PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter
 target_link_options(xbwcore PRIVATE
   "-Wl,-z,max-page-size=16384"
   "-Wl,--gc-sections"
+  "-Wl,--icf=all"
+  "-Wl,--pack-dyn-relocs=android"
   "-Wl,--strip-debug")

@@ -195,6 +195,8 @@ target_link_options(fbneo PRIVATE
   "-Wl,--version-script=${LR}/link.T"
   "-Wl,-z,max-page-size=16384"
   "-Wl,--gc-sections"
+  "-Wl,--icf=all"
+  "-Wl,--pack-dyn-relocs=android"
   "-Wl,--strip-debug"
   "-Wl,-no-undefined")
 target_link_libraries(fbneo PRIVATE log m)

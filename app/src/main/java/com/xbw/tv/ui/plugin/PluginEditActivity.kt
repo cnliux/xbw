@@ -13,6 +13,7 @@ import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.plugin.PluginRepository
 import com.xbw.tv.data.plugin.PluginSource
 import com.xbw.tv.databinding.ActivityPluginEditBinding
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.lifecycle.lifecycleScope
@@ -70,7 +71,7 @@ class PluginEditActivity : androidx.appcompat.app.AppCompatActivity() {
                 id = PluginSource.deriveId(url),
                 title = name, platform = platform.key, listUrl = url
             )
-            val count = runCatching {
+            val count = runSuspendCatching {
                 PluginRepository.load(this@PluginEditActivity, probe, force = true).size
             }
                 .getOrElse {

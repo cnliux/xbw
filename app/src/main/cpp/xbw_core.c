@@ -110,6 +110,10 @@ static pthread_t g_render_thread;
 static int g_emu_started;
 static int g_render_started;
 
+/* 会话生命周期锁：loadCore / 换 ROM 兜底 / stop / 存档读档 串行化。
+ * onDestroy 在独立线程 stop，快速退出再进新游戏时不能和下一次 loadCore 并发。 */
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* 跨线程计数器用 acquire/release，避免 volatile 在 AArch64 上的数据竞争 */
 #define ATOMIC_LOAD(x)  __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 #define ATOMIC_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
@@ -497,6 +501,8 @@ typedef struct { uint8_t *px; size_t cap; unsigned w, h, bpp; } vslot;
 static vslot g_vpool[VIDEO_SLOTS];
 static volatile int g_vhead, g_vtail, g_vdropped;
 static volatile int g_render_run;
+static pthread_mutex_t g_frame_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_frame_cond = PTHREAD_COND_INITIALIZER;
 
 static void vpool_free(void) {
     for (int i = 0; i < VIDEO_SLOTS; i++) { free(g_vpool[i].px); g_vpool[i].px = NULL; g_vpool[i].cap = 0; }
@@ -532,6 +538,9 @@ static void cb_video_refresh(const void *data, unsigned width, unsigned height, 
     s->h = height;
     s->bpp = bpp;
     ATOMIC_STORE(g_vhead, next);   /* release：帧数据就绪后才让渲染线程取用 */
+    pthread_mutex_lock(&g_frame_lock);
+    pthread_cond_signal(&g_frame_cond);
+    pthread_mutex_unlock(&g_frame_lock);
     g_video_ms += (double)(now_ns() - t0) / 1e6;
 }
 
@@ -546,8 +555,19 @@ static void *render_thread(void *arg) {
         const int head = ATOMIC_LOAD(g_vhead);
         int tail = ATOMIC_LOAD(g_vtail);
         if (head == tail) {
-            struct timespec s = {0, 2 * 1000 * 1000};
-            nanosleep(&s, NULL);
+            /* 等新帧信号（带 100ms 超时兜底，保证 g_render_run 变化能被及时看到） */
+            pthread_mutex_lock(&g_frame_lock);
+            if (ATOMIC_LOAD(g_vhead) == ATOMIC_LOAD(g_vtail) && ATOMIC_LOAD(g_render_run)) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 100 * 1000 * 1000;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&g_frame_cond, &g_frame_lock, &ts);
+            }
+            pthread_mutex_unlock(&g_frame_lock);
             continue;
         }
         int pick = (head - 1 + VIDEO_SLOTS) % VIDEO_SLOTS;   /* 最新一帧 */
@@ -715,7 +735,7 @@ static void *emu_thread(void *arg) {
     }
     int64_t stat_win = now_ns();
     uint32_t stat_frames = 0;
-    uint64_t stat_samples = 0;
+    uint64_t stat_samples = g_samples_written;
 
     while (ATOMIC_LOAD(g_running)) {
         /* 金手指在暂停判定之前应用：暂停中开关金手指也要能立刻生效 */
@@ -750,7 +770,7 @@ static void *emu_thread(void *arg) {
         }
 
         int64_t stat_now = now_ns();
-        if (stat_now - stat_win >= 1000000000LL) {
+        if (stat_now - stat_win >= 5000000000LL) {
             double measured = stat_frames * 1e9 / (double)(stat_now - stat_win);
             double rate = (double)(g_samples_written - stat_samples) / 2.0 * 1e9 / (double)(stat_now - stat_win);
             LOGI("fps measured=%.2f target=%.2f audio=%d frames/s=%.0f/%.0f run=%.1f vid=%.1f aud=%.1f drop=%d",
@@ -846,9 +866,9 @@ static bool try_load_rom(void) {
     return core.load_game(&gi);
 }
 
-/* 统一收尾：nativeStop 与 loadCore 失败回滚共用。
+/* 统一收尾：nativeStop 与 loadCore 失败回滚共用（调用方必须持有 g_session_lock）。
  * 先停线程再拆核心，避免 retro_run / AudioTrack.write 运行时被 dlclose。 */
-static void release_session(JNIEnv *env, bool save_sram) {
+static void release_session_locked(JNIEnv *env, bool save_sram) {
     ATOMIC_STORE(g_running, 0);
     if (g_emu_started) {
         pthread_join(g_emu_thread, NULL);
@@ -859,6 +879,9 @@ static void release_session(JNIEnv *env, bool save_sram) {
     if (save_sram && g_core_inited) save_sram_to_disk();
 
     ATOMIC_STORE(g_render_run, 0);
+    pthread_mutex_lock(&g_frame_lock);
+    pthread_cond_broadcast(&g_frame_cond);
+    pthread_mutex_unlock(&g_frame_lock);
     if (g_render_started) {
         pthread_join(g_render_thread, NULL);
         g_render_started = 0;
@@ -907,22 +930,32 @@ static void release_session(JNIEnv *env, bool save_sram) {
 }
 
 /* 从零建立一个完整会话（dlopen → init → load_game）：首次加载与 FBNeo 换 ROM
- * 兜底共用。失败时 release_session 会把 dlopen/init/audio ring 全部回滚，
- * 因此兜底必须重新走一遍整套流程，不能依赖上一个失败实例的残留句柄。 */
+ * 兜底共用。失败时 release_session_locked 会把 dlopen/init/audio ring 全部回滚，
+ * 因此兜底必须重新走一遍整套流程，不能依赖上一个失败实例的残留句柄。
+ * 全程持有 g_session_lock，与 stop / 存档读档互斥。 */
 static jboolean load_core_session(JNIEnv *env, const char *lib,
                                   const char *system_dir, const char *rom_path) {
-    if (core.handle) release_session(env, false);   /* 清掉上一次失败留下的半截会话 */
+    pthread_mutex_lock(&g_session_lock);
+    jboolean ok = JNI_FALSE;
+    if (ATOMIC_LOAD(g_running)) {
+        LOGE("loadCore rejected: previous session still running");
+        goto done;
+    }
+    /* 兜底重载时传入的就是 g_core_lib 本身，snprintf 自拷贝到同一缓冲区是未定义行为 */
+    if (lib && lib != g_core_lib)
+        snprintf(g_core_lib, sizeof(g_core_lib), "%s", lib);
+    if (core.handle) release_session_locked(env, false);   /* 清掉上一次失败留下的半截会话 */
 
-    core.handle = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    core.handle = dlopen(g_core_lib, RTLD_NOW | RTLD_LOCAL);
     if (!core.handle) {
         LOGE("dlopen failed: %s", dlerror());
-        return JNI_FALSE;
+        goto done;
     }
-    if (!resolve_core_symbols()) { release_session(env, false); return JNI_FALSE; }
+    if (!resolve_core_symbols()) { release_session_locked(env, false); goto done; }
     if (core.api_version() != RETRO_API_VERSION) {
         LOGE("retro api mismatch: core=%u frontend=%u", core.api_version(), RETRO_API_VERSION);
-        release_session(env, false);
-        return JNI_FALSE;
+        release_session_locked(env, false);
+        goto done;
     }
 
     /* 兜底重载时传入的就是 g_system_dir 本身，snprintf 自拷贝到同一缓冲区是未定义行为 */
@@ -933,8 +966,8 @@ static jboolean load_core_session(JNIEnv *env, const char *lib,
     g_audio_ring = malloc(AUDIO_RING_SAMPLES * sizeof(int16_t));
     if (!g_audio_ring) {
         LOGE("audio ring alloc failed");
-        release_session(env, false);
-        return JNI_FALSE;
+        release_session_locked(env, false);
+        goto done;
     }
     ATOMIC_STORE(g_audio_head, 0);
     ATOMIC_STORE(g_audio_tail, 0);
@@ -962,8 +995,8 @@ static jboolean load_core_session(JNIEnv *env, const char *lib,
 
     if (!try_load_rom()) {
         LOGE("retro_load_game failed: %s", g_rom_path);
-        release_session(env, false);
-        return JNI_FALSE;
+        release_session_locked(env, false);
+        goto done;
     }
 
     struct retro_system_av_info av;
@@ -976,7 +1009,10 @@ static jboolean load_core_session(JNIEnv *env, const char *lib,
     g_sample_rate = av.timing.sample_rate;
     LOGI("loaded ok: base=%ux%u fps=%.3f rate=%.0f fmt=%u",
          g_base_w, g_base_h, g_fps, g_sample_rate, g_buf_format);
-    return JNI_TRUE;
+    ok = JNI_TRUE;
+done:
+    pthread_mutex_unlock(&g_session_lock);
+    return ok;
 }
 
 /* ── JNI 入口 ──────────────────────────────────────────────────── */
@@ -993,8 +1029,7 @@ Java_com_xbw_tv_core_RetroCore_nativeLoadCore(JNIEnv *env, jclass cls, jstring c
     const char *lib = (*env)->GetStringUTFChars(env, coreLib, NULL);
     const char *sd = (*env)->GetStringUTFChars(env, systemDir, NULL);
     const char *rp = (*env)->GetStringUTFChars(env, romPath, NULL);
-    snprintf(g_core_lib, sizeof(g_core_lib), "%s", lib ? lib : "");
-    jboolean ok = load_core_session(env, g_core_lib, sd, rp);
+    jboolean ok = load_core_session(env, lib, sd, rp);
     if (lib) (*env)->ReleaseStringUTFChars(env, coreLib, lib);
     if (sd) (*env)->ReleaseStringUTFChars(env, systemDir, sd);
     if (rp) (*env)->ReleaseStringUTFChars(env, romPath, rp);
@@ -1089,11 +1124,13 @@ JNIEXPORT void JNICALL Java_com_xbw_tv_core_RetroCore_nativeReset(JNIEnv *env, j
 
 JNIEXPORT jbyteArray JNICALL Java_com_xbw_tv_core_RetroCore_nativeSaveState(JNIEnv *env, jclass cls) {
     (void)cls;
-    if (!core.serialize_size || !core.serialize) return NULL;
+    pthread_mutex_lock(&g_session_lock);
+    jbyteArray out = NULL;
+    if (!core.serialize_size || !core.serialize) goto done;
     size_t sz = core.serialize_size();
-    if (!sz) return NULL;
+    if (!sz) goto done;
     void *buf = malloc(sz);
-    if (!buf) return NULL;
+    if (!buf) goto done;
     bool ok;
     if (ATOMIC_LOAD(g_running) && g_emu_started) {
         /* 仿真线程在跑：serialize 只能由它调用（和 retro_run 串行，否则状态被抢坏） */
@@ -1104,25 +1141,29 @@ JNIEXPORT jbyteArray JNICALL Java_com_xbw_tv_core_RetroCore_nativeSaveState(JNIE
     }
     if (!ok) {
         free(buf);
-        return NULL;
+        goto done;
     }
     /* libretro 原型是 retro_serialize(void *data, size_t len)：
      * 少传 len 时 x1 是脏寄存器，FCEUmm 会直接拒绝，别的核可能越界写。
      * 结果拷进 Java 字节数组；loadState 按同一长度校验。 */
-    jbyteArray out = (*env)->NewByteArray(env, (jsize)sz);
+    out = (*env)->NewByteArray(env, (jsize)sz);
     if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)sz, (jbyte *)buf);
     free(buf);
+done:
+    pthread_mutex_unlock(&g_session_lock);
     return out;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_xbw_tv_core_RetroCore_nativeLoadState(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
-    if (!core.unserialize || !data) return JNI_FALSE;
+    pthread_mutex_lock(&g_session_lock);
+    jboolean result = JNI_FALSE;
+    if (!core.unserialize || !data) goto done;
     jsize n = (*env)->GetArrayLength(env, data);
-    if (n <= 0) return JNI_FALSE;
+    if (n <= 0) goto done;
     jbyte *p = (*env)->GetByteArrayElements(env, data, NULL);
-    if (!p) return JNI_FALSE;
+    if (!p) goto done;
     bool ok;
     if (ATOMIC_LOAD(g_running) && g_emu_started) {
         /* 同存档：unserialize 也交给仿真线程，这里等它让出一帧（上限 2 秒） */
@@ -1132,13 +1173,18 @@ Java_com_xbw_tv_core_RetroCore_nativeLoadState(JNIEnv *env, jclass cls, jbyteArr
         if (ok) g_cheat_dirty = 1;
     }
     (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    result = ok ? JNI_TRUE : JNI_FALSE;
+done:
+    pthread_mutex_unlock(&g_session_lock);
+    return result;
 }
 
 /* 退出前调用：SRAM 落盘（在 stop 拆核心之前！） */
 JNIEXPORT void JNICALL Java_com_xbw_tv_core_RetroCore_nativeSaveSram(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
+    pthread_mutex_lock(&g_session_lock);
     save_sram_to_disk();
+    pthread_mutex_unlock(&g_session_lock);
 }
 
 JNIEXPORT void JNICALL
@@ -1230,7 +1276,7 @@ JNIEXPORT void JNICALL Java_com_xbw_tv_core_RetroCore_nativeSetCoreOption(JNIEnv
 JNIEXPORT jboolean JNICALL
 Java_com_xbw_tv_core_RetroCore_nativeLoadAlternativeRom(JNIEnv *env, jclass cls, jstring romPath) {
     (void)cls;
-    if (!g_core_lib[0] || g_running) return JNI_FALSE;
+    if (!g_core_lib[0] || ATOMIC_LOAD(g_running)) return JNI_FALSE;
     const char *rp = (*env)->GetStringUTFChars(env, romPath, NULL);
     jboolean ok = load_core_session(env, g_core_lib, g_system_dir, rp);
     if (rp) (*env)->ReleaseStringUTFChars(env, romPath, rp);
@@ -1248,7 +1294,9 @@ JNIEXPORT jintArray JNICALL Java_com_xbw_tv_core_RetroCore_nativeAvInfo(JNIEnv *
 
 JNIEXPORT void JNICALL Java_com_xbw_tv_core_RetroCore_nativeStop(JNIEnv *env, jclass cls) {
     (void)cls;
-    if (!ATOMIC_LOAD(g_running) && !core.handle) return;
-    release_session(env, true);
+    pthread_mutex_lock(&g_session_lock);
+    if (ATOMIC_LOAD(g_running) || core.handle)
+        release_session_locked(env, true);
+    pthread_mutex_unlock(&g_session_lock);
 }
 

@@ -1,5 +1,6 @@
 package com.xbw.tv.ui.settings
 
+import android.annotation.SuppressLint
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -175,9 +176,11 @@ class SettingsActivity : AppCompatActivity() {
         return super.dispatchGenericMotionEvent(event)
     }
 
+    @SuppressLint("GestureBackNavigation")
     private fun applyHotkey(keyCode: Int) {
         // 任何按键都允许绑定（音量键也算）；只挡"既无键码也无扫描码"的空事件
         if (!MotionKeyBridge.canBindAsHotkey(keyCode)) return
+        // 捕获模式下按 BACK = 取消捕获（不是拦截系统返回）
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             capturingHotkey = false
             binding.hotkeyCaptureHint.visibility = View.GONE

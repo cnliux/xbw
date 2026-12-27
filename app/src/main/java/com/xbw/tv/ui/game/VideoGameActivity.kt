@@ -75,8 +75,4 @@ class VideoGameActivity : AppCompatActivity() {
         if (keyCode == KeyEvent.KEYCODE_MENU) { finish(); return true }
         return super.onKeyDown(keyCode, event)
     }
-
-    override fun onBackPressed() {
-        super.onBackPressed()
-    }
 }

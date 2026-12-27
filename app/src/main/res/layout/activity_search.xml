@@ -12,12 +12,13 @@
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingLeft="28dp"
+        android:paddingStart="28dp"
         android:paddingTop="20dp"
-        android:paddingRight="28dp"
+        android:paddingEnd="28dp"
         android:paddingBottom="8dp">
 
         <EditText
+            android:importantForAutofill="no"
             android:id="@+id/et_keyword"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
@@ -28,8 +29,8 @@
             android:inputType="text"
             android:maxLines="1"
             android:minHeight="52dp"
-            android:paddingLeft="16dp"
-            android:paddingRight="16dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
             android:textColor="@color/xbw_text_primary"
             android:textColorHint="@color/xbw_text_disabled"
             android:textSize="16sp" />
@@ -39,7 +40,7 @@
             style="@style/TVButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="10dp"
+            android:layout_marginStart="10dp"
             android:text="@string/search_go" />
     </LinearLayout>
 
@@ -47,7 +48,8 @@
         android:id="@+id/status_line"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:paddingLeft="32dp"
+        android:paddingStart="32dp"
+        android:paddingEnd="32dp"
         android:paddingBottom="4dp"
         android:textColor="@color/xbw_text_disabled"
         android:textSize="12sp" />
@@ -59,8 +61,8 @@
         android:layout_height="wrap_content"
         android:gravity="center_horizontal"
         android:orientation="vertical"
-        android:paddingLeft="12dp"
-        android:paddingRight="12dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
         android:paddingBottom="6dp" />
 
     <FrameLayout
@@ -76,8 +78,8 @@
             android:layout_height="match_parent"
             android:clipChildren="false"
             android:clipToPadding="false"
-            android:paddingLeft="24dp"
-            android:paddingRight="24dp"
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp"
             android:paddingBottom="24dp" />
 
         <ProgressBar

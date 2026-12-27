@@ -101,6 +101,8 @@ target_link_options(fceumm PRIVATE
   "-Wl,--version-script=${CORE_DIR}/drivers/libretro/link.T"
   "-Wl,-z,max-page-size=16384"
   "-Wl,--gc-sections"
+  "-Wl,--icf=all"
+  "-Wl,--pack-dyn-relocs=android"
   "-Wl,--strip-debug"
 )
 

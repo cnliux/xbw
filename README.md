@@ -16,9 +16,9 @@
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| JDK | 17 | AGP 8.5 要求 |
-| Android SDK | platform 34 + build-tools 34.0.0 | `local.properties` 写 `sdk.dir=...` |
-| Gradle | 8.9 | 仓库自带 wrapper（腾讯镜像分发地址） |
+| JDK | 17 | AGP 9.5 要求 |
+| Android SDK | platform 37 + build-tools 37.0.0 | `local.properties` 写 `sdk.dir=...` |
+| Gradle | 9.6.1 | 仓库自带 wrapper（腾讯镜像分发地址） |
 
 ### 编译
 
@@ -40,7 +40,7 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb shell monkey -p com.xbw.tv.debug 1   # 或从 TV 桌面「小霸王 TV」图标进入
 ```
 
-minSdk 21（覆盖 Android 5.0+ 的绝大多数盒子）。debug 包名带 `.debug` 后缀，与正式签名包共存。
+minSdk 23（覆盖 Android 6.0+ 的绝大多数盒子）。debug 包名带 `.debug` 后缀，与正式签名包共存。
 
 ## 功能地图
 
@@ -111,7 +111,7 @@ tools/
 - **数据层**：缓存只是加速手段。进任何分类：先渲染 Room 缓存 → 立刻发强制刷新 → 成功则替换，失败保留缓存并提示。缓存永不导致"看不到新游戏"。
 - **搜索只给"玩得动的"**：站点搜索是全站检索，会返回 Java / NDS / DOS / Flash 等没有原生核心的平台。搜索结果先按 `search_index.categoryKey` 与 `game_platform` 缓存判定，未知项才现查 play 页（并发 4、单次最多 24 个）并缓存；抓不到时保守放行，绝不误伤。搜索 URL 必须带 `page=1`（缺省 page 的搜索请求站点会返回空列表）。
 - **平台 ↔ 核心只有一张表**：`CoreRouter` 依据 play 页的 `gameType/gromname/gsystem` 判定 FC→fceumm、街机→fbneo、SFC→snes9x、GBA→mgba、MD→genesis_plus_gx；ROM 准备与搜索过滤共用，杜绝两处规则漂移。ROM 失败分「该平台无核心」「下载/解包失败（可重试）」两类提示，不再一律报"暂无核心"。
-- **全原生引擎**：游戏运行只有一条路 —— libretro 核心（FC=FCEUmm，街机=FBNeo），C 层直出 RGB 帧 + AudioTrack 阻塞写自动限速，实测 Mali-450 老盒子 60fps 稳定（早期 WebView+JS 引擎因老盒子合成栈掉帧已整体移除）。ROM 经 `RomProvider` 从 `file.1990i.com` 直链抓（gromname 规则见 §2.6），缓存后离线秒开。手柄未映射键一律吞掉（修复 USB 手柄杂键触发系统行为的顽疾）。
+- **全原生引擎**：游戏运行只有一条路 —— libretro 核心（FC=FCEUmm、街机=FBNeo、SFC=SNES9x、GBA=mGBA、MD=Genesis-Plus-GX），C 层直出 RGB 帧 + AudioTrack 阻塞写自动限速，实测 Mali-450 老盒子 60fps 稳定（早期 WebView+JS 引擎因老盒子合成栈掉帧已整体移除）。ROM 经 `RomProvider` 从 `file.1990i.com` 直链抓（gromname 规则见 §2.6），缓存后离线秒开。手柄未映射键一律吞掉（修复 USB 手柄杂键触发系统行为的顽疾）。
 - **FC 核心选型结论（2026-10 评估）**：保留 **FCEUmm**，不引入 Nestopia UE。Nestopia 精度更高（NESdev 测试套件过得多），但 FCEUmm 更快、mapper 覆盖更宽（专门为非正版/改版卡带做过扩充），RetroPie 与 libretro 官方 core info 都把 FCEUmm 标为"低资源、移动/嵌入式首选"；Nestopia 在 Pi 级设备上就有掉帧记录，Mali-450 老盒子风险更高，且体积更大（内嵌 5.9MB 数据库）、需要 C++ STL、还没有 Game Genie。Mesen 无 Android libretro 版本。
 - **金手指线程铁律**：`retro_cheat_set` 会改核心内部读处理器（FCEUmm: FCEUI_AddCheat），**只能在仿真线程调用**。UI 线程只往 native 队列塞字符串（`RetroCore.setCheats` → `g_cheat_dirty`），emu 循环每帧检查并整表重放；读档后自动重新下发。街机 FBNeo 的 cheat 是上游空实现，面板对非 FC 核心直接提示「暂不支持」。
 - **输入模型**：物理 keyCode →（`KeySettings.logicalOf(player, keyCode)`）→ GameButton → retro 位图；摇杆 AXIS 也按当前玩家映射折算方向位。最多 4 名玩家：设备按接入顺序自动分配 1P→4P，拔掉自动释放；4 人已满时后续设备轮转共享，多个设备可同时控制同一玩家（按键按位合并，互不覆盖）。设置→按键映射顶部可切 1P~4P 独立改键，未改的键继承全局默认，支持「从 1P 复制」与「只清当前玩家」。菜单热键默认 SELECT，另留 MENU / 长按 START / 手柄 MODE(HOME) 呼出工具条。
@@ -139,25 +139,26 @@ tools/
 因此偶尔仍会看到没核心的平台，点进去会提示"暂无原生核心"。
 
 **关于"自动升级从哪个 CDN 下载"**：不固定。每次检查到新版本都会并发探活 GitHub 直连
-与 gh-proxy / ghfast / ghproxy.net / ghproxy.cn，按当次实测毫秒数排序，最快的先下；
-下载中断就顺位换下一个，落盘还会校验确实是 APK（>1MB 且 `PK` 头），
-避免镜像返回 HTML 错误页时把安装器搞崩。所以"哪个源最快"会随用户网络自动变。
+与 `CdnPicker.MIRRORS` 里的全部镜像，按当次实测毫秒数排序，最快的先下（结果缓存 30 分钟）；
+下载中断就顺位换下一个，落盘会校验确实是 APK（>1MB 且 `PK` 头）、对齐 API 报的资产大小，
+并在 API 提供 `digest` 时校验 SHA-256，避免镜像返回 HTML 错误页或坏包时把安装器搞崩。
+所以"哪个源最快"会随用户网络自动变。
 
 ## 自动构建与发布
 
-推 `master` 即自动出包（也可 Actions 页手动触发）：
+推 `master` 即自动出包（也可 Actions 页手动触发）；PR 只跑单测/lint/assembleDebug，不发布 Release：
 
 1. `.github/workflows/build.yml` 按 `vendor/*` 里锁定的 commit 精确还原 6 个上游仓库；
-2. JDK 17 + NDK 27.2 + CMake 3.22.1 编 debug/release 两个 APK；
+2. 先跑 `:app:testDebugUnitTest` + `:app:lintDebug` 质量门禁，再用 JDK 17 + NDK 27.2 + CMake 3.22.1 编 debug/release 两个 APK；
 3. 发布到 GitHub Release，**tag = `v<major>.<minor>.<patch>`**：首个正式版 `v0.0.1`，
    之后每次自动 patch+1（从上一个 Release tag 推导，不需要提交回仓库）；
 4. Gradle 通过 `-PappVersion=0.0.N` 把版本号同时写进 `versionName` 和派生的 `versionCode`
    （`0.0.1→1`、`0.0.14→14`、`1.2.3→1002003`），App 内 `UpdateChecker` 用同一套算法比大小。
 
 App 侧：设置→进游戏时自动升级（默认开，进游戏静默检测，6 小时一次）、
-设置→立即检查更新。下载同一份 Release 资产时会**并发 HEAD 探活 GitHub 直连 + 4 个镜像**，
+设置→立即检查更新。下载同一份 Release 资产时会**并发 HEAD 探活 GitHub 直连 + 全部镜像**，
 按当次实测响应时间排序、最快的先下（不写死偏好，因为哪个 CDN 快完全取决于用户当前网络）；
-下载失败顺位换源重试，落盘还会校验确实是 APK（防止镜像用 200 返回错误页），
+下载失败顺位换源重试，落盘会校验 APK 魔数/大小/SHA-256（防止镜像用 200 返回错误页或坏包），
 完成后经 FileProvider 拉起系统安装器。
 
 ## 免责声明

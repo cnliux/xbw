@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.content.Intent
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -46,6 +47,25 @@ class SearchActivity : AppCompatActivity() {
         )
         binding = ActivitySearchBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                // 焦点在内置键盘上：B 先回输入框，再退页面
+                if (binding.keyboardPanel.visibility == android.view.View.VISIBLE) {
+                    var v: android.view.View? = currentFocus
+                    var inPanel = false
+                    while (v != null) {
+                        if (v === binding.keyboardPanel) { inPanel = true; break }
+                        v = v.parent as? android.view.View
+                    }
+                    if (inPanel) {
+                        binding.etKeyword.requestFocus()
+                        return
+                    }
+                }
+                finish()
+            }
+        })
 
         adapter = GameCardAdapter(onClick = { item -> Nav.openGame(this, item) })
         binding.rvResults.layoutManager = GridLayoutManager(this, spanCount())
@@ -246,25 +266,5 @@ class SearchActivity : AppCompatActivity() {
         }
         binding.statusLine.text = msg
         binding.emptyText.visibility = android.view.View.VISIBLE
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        // 焦点在内置键盘上：B 先回输入框，再退页面
-        if (binding.keyboardPanel.visibility == android.view.View.VISIBLE) {
-            var v: android.view.View? = currentFocus
-            var inPanel = false
-            while (v != null) {
-                if (v === binding.keyboardPanel) { inPanel = true; break }
-                v = v.parent as? android.view.View
-            }
-            if (inPanel) {
-                binding.etKeyword.requestFocus()
-                return
-            }
-        }
-        // 系统 IME 已屏蔽，输入框上 B 直接退出（不再走"先清焦点"那步）
-        @Suppress("DEPRECATION")
-        super.onBackPressed()
     }
 }

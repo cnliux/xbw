@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -186,7 +187,7 @@ class NativeGameActivity : AppCompatActivity() {
     private val deviceAxisBits = mutableMapOf<Int, Int>()
 
     /** 每个玩家最终下发给 native 的位图（仅用于去重） */
-    private val padBits = IntArray(MAX_PLAYER) { 0 }
+    private val padBits = IntArray(MAX_PLAYER)
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {}
@@ -231,6 +232,10 @@ class NativeGameActivity : AppCompatActivity() {
             override fun surfaceCreated(holder: SurfaceHolder) { core.setSurface(holder.surface) }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
             override fun surfaceDestroyed(holder: SurfaceHolder) { core.setSurface(null) }
+        })
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = handleSystemBack()
         })
 
         wireToolbar()
@@ -1027,10 +1032,27 @@ class NativeGameActivity : AppCompatActivity() {
 
     private fun isLoading(): Boolean = binding.loadingOverlay.visibility == View.VISIBLE
 
+    /** 系统 BACK 统一走 OnBackPressedDispatcher（targetSdk 36 预测性返回兼容） */
+    private fun handleSystemBack() {
+        if (isFinishing) return
+        if (loadFailed || (!core.running && isLoading())) {
+            finish()
+            return
+        }
+        when {
+            cheatPanelVisible -> hideCheatPanel()
+            toolbarVisible -> hideToolbar()
+            else -> confirmExit()
+        }
+    }
+
+    /** TV 遥控器 BACK 仍以按键事件到达，这里只用于放行给系统返回分发器 */
+    @SuppressLint("GestureBackNavigation")
+    private fun isSystemBack(event: KeyEvent): Boolean = event.keyCode == KeyEvent.KEYCODE_BACK
+
     private fun isExitIntent(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_UP) return false
         return when (event.keyCode) {
-            KeyEvent.KEYCODE_BACK,
             KeyEvent.KEYCODE_BUTTON_B,
             KeyEvent.KEYCODE_BUTTON_START,
             KeyEvent.KEYCODE_MENU -> true
@@ -1040,6 +1062,7 @@ class NativeGameActivity : AppCompatActivity() {
 
     /** 加载阶段：只放行退出，其余按键全吞（避免未映射键乱焦点） */
     private fun handleExitWhileLoading(event: KeyEvent): Boolean {
+        if (isSystemBack(event)) return super.dispatchKeyEvent(event)
         if (isExitIntent(event)) finish()
         return true
     }
@@ -1051,7 +1074,7 @@ class NativeGameActivity : AppCompatActivity() {
      */
     private fun onKeyInToolbar(event: KeyEvent): Boolean {
         when (event.keyCode) {
-            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
+            KeyEvent.KEYCODE_MENU -> {
                 if (event.action == KeyEvent.ACTION_UP) hideToolbar()
                 return true
             }
@@ -1067,7 +1090,7 @@ class NativeGameActivity : AppCompatActivity() {
     /** 金手指面板模式：焦点在列表/按钮间，BACK 与菜单键关闭 */
     private fun onKeyInCheatPanel(event: KeyEvent): Boolean {
         when (event.keyCode) {
-            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
+            KeyEvent.KEYCODE_MENU -> {
                 if (event.action == KeyEvent.ACTION_UP) hideCheatPanel()
                 return true
             }
@@ -1134,10 +1157,7 @@ class NativeGameActivity : AppCompatActivity() {
             return true
         }
 
-        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-            if (event.action == KeyEvent.ACTION_UP) confirmExit()
-            return true
-        }
+        if (isSystemBack(event)) return super.dispatchKeyEvent(event)
 
         // 只有该键在任意玩家映射里有意义时才分配玩家槽位：BACK/MENU/工具条键
         // 走的是各自的路由，先分配会让遥控器白占一个 P 位。

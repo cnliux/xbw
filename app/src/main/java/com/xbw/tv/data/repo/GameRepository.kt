@@ -57,6 +57,29 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
 
         /** 第三方源在"伪装分页"时每页给多少条（与站点每页 20 条一致） */
         private const val PAGE_SIZE = 20
+
+        /** 相关度：0 完全相等、1 前缀、2 包含、3 其它（稳定排序下同档保持原顺序） */
+        internal fun relevance(name: String, kw: String): Int {
+            val n = name.lowercase()
+            val q = kw.lowercase()
+            return when {
+                n == q -> 0
+                n.startsWith(q) -> 1
+                n.contains(q) -> 2
+                else -> 3
+            }
+        }
+
+        /** URL 模板里带 page= 的，替换页码；否则拼页码参数 */
+        internal fun expand(pathTemplate: String, page: Int): String {
+            val abs = SiteConfig.absolutize(pathTemplate)
+            return if (abs.contains("page=")) {
+                abs.replace(Regex("page=\\d+"), "page=$page")
+            } else {
+                val sep = if (abs.contains("?")) "&" else "?"
+                "$abs${sep}page=$page"
+            }
+        }
     }
 
     private val memory = LruCache<String, List<GameItem>>(12)
@@ -252,7 +275,8 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
     suspend fun search(keyword: String): LoadResult {
         val kw = keyword.trim()
         if (kw.isEmpty()) return LoadResult(emptyList(), false, 1, 1)
-        return lockFor("search:$kw").withLock {
+        // 所有搜索共用一个锁：按关键词建锁会让 locks 随搜索词无限增长
+        return lockFor("search").withLock {
             val html = HttpFetcher.fetchHtml(SiteConfig.searchUrl(kw))
             val parsed = YikmParser.parseList(html, 1)
             val items = parsed.items.map { it.copy(source = GameItem.SOURCE_SEARCH) }
@@ -296,18 +320,6 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
                 "plugin=${pluginItems.size} -> ${playable.size}")
         return LoadResult(playable, false, 1, 1,
             fetchedAt = System.currentTimeMillis())
-    }
-
-    /** 相关度：0 完全相等、1 前缀、2 包含、3 其它（稳定排序下同档保持原顺序） */
-    private fun relevance(name: String, kw: String): Int {
-        val n = name.lowercase()
-        val q = kw.lowercase()
-        return when {
-            n == q -> 0
-            n.startsWith(q) -> 1
-            n.contains(q) -> 2
-            else -> 3
-        }
     }
 
     /**
@@ -471,17 +483,6 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
             val list = CheatParser.parse(text)
             cheatMem.put(id, list)
             list
-        }
-    }
-
-    /** URL 模板里带 page= 的，替换页码；否则拼页码参数 */
-    private fun expand(pathTemplate: String, page: Int): String {
-        val abs = SiteConfig.absolutize(pathTemplate)
-        return if (abs.contains("page=")) {
-            abs.replace(Regex("page=\\d+"), "page=$page")
-        } else {
-            val sep = if (abs.contains("?")) "&" else "?"
-            "$abs${sep}page=$page"
         }
     }
 

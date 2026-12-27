@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 原生核心游戏页：SurfaceView 全屏 + 底部工具条 + 金手指面板 + 加载层 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#FF000000">
@@ -129,7 +130,8 @@
         android:background="#99000000"
         android:clickable="true"
         android:focusable="false"
-        android:visibility="gone" />
+        android:visibility="gone"
+        tools:ignore="KeyboardInaccessibleWidget" />
 
     <!-- 金手指面板（FC=RAM 码开关，街机=选项环切；从工具条呼出，BACK/菜单键关闭）
          宽度 match_parent + 左右留白，保证任何分辨率都不超屏；列表高度在代码里按

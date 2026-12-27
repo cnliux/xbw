@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -57,6 +58,10 @@ class LobbyActivity : AppCompatActivity() {
         /** BIOS 预热每个进程只做一次（onCreate 重建不重复提示/下载） */
         @Volatile
         private var biosPrewarmStarted = false
+
+        /** GitHub 镜像测速每个进程只做一次（onCreate 重建不重复探 8 个源） */
+        @Volatile
+        private var cdnWarmupStarted = false
     }
 
     /**
@@ -66,9 +71,12 @@ class LobbyActivity : AppCompatActivity() {
      */
     private fun prewarmArcadeBios() {
         // GitHub 镜像测速：BIOS/金手指竞速下载共用（无论 BIOS 是否已就位都要测，
-        // 金手指 ini 每次进新街机都可能用到）。后台跑，不阻塞启动
-        lifecycleScope.launch(Dispatchers.IO) {
-            runSuspendCatching { com.xbw.tv.data.net.CdnPicker.warmup() }
+        // 金手指 ini 每次进新街机都可能用到）。后台跑，不阻塞启动；每进程只测一次
+        if (!cdnWarmupStarted) {
+            cdnWarmupStarted = true
+            lifecycleScope.launch(Dispatchers.IO) {
+                runSuspendCatching { com.xbw.tv.data.net.CdnPicker.warmup() }
+            }
         }
         if (biosPrewarmStarted) return
         if (RomProvider.pendingPrewarmBios(applicationContext).isEmpty()) return
@@ -89,9 +97,7 @@ class LobbyActivity : AppCompatActivity() {
 
     /** Android 6~9：扫 U盘需要读写外部存储权限，授权后立刻重扫当前分类 */
     private fun ensureUsbAccess() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        ) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
         val perm = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             android.Manifest.permission.WRITE_EXTERNAL_STORAGE
         } else {
@@ -132,6 +138,20 @@ class LobbyActivity : AppCompatActivity() {
         setupPager()
         observe()
         observeFavorites()
+
+        // 遥控器 BACK：列表不在顶部先回第一张卡片；在顶部则退出（targetSdk 36 走返回分发器）
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val lm = binding.rvGames.layoutManager as? GridLayoutManager
+                val firstVisible = lm?.findFirstVisibleItemPosition() ?: 0
+                if (firstVisible > 0) {
+                    binding.rvGames.scrollToPosition(0)
+                    binding.rvGames.post { lm?.findViewByPosition(0)?.requestFocus() }
+                } else {
+                    finish()
+                }
+            }
+        })
 
         viewModel.enter(LobbyCategory.BuiltIn(GameCategory.ALL))
         prewarmArcadeBios()
@@ -371,20 +391,11 @@ class LobbyActivity : AppCompatActivity() {
     }
 
     /**
-     * 遥控器 BACK 在顶层 = 退出；如果焦点不在列表顶部，
-     * 先回到第一张卡片（防止遥控器在分类行误按退出）。
+     * 菜单键 = 收藏当前聚焦的卡片（遥控器好按；手柄用长按 A/OK 也行）。
+     * 遥控器 BACK 由 OnBackPressedCallback 处理（见 onCreate）。
      */
     @SuppressLint("ClickableViewAccessibility")
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            val lm = binding.rvGames.layoutManager as? GridLayoutManager
-            val firstVisible = (lm?.findFirstVisibleItemPosition() ?: 0)
-            if (firstVisible > 0) {
-                binding.rvGames.scrollToPosition(0)
-                binding.rvGames.post { lm?.findViewByPosition(0)?.requestFocus() }
-                return true
-            }
-        }
         // 菜单键 = 收藏当前聚焦的卡片（遥控器好按；手柄用长按 A/OK 也行）
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             var focused: View? = binding.rvGames.findFocus()

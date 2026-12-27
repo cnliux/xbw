@@ -138,6 +138,51 @@ class UpdateCheckerTest {
         }
     }
 
+    @Test
+    fun `解析 GitHub Release JSON 能处理转义引号并取到资产大小与 sha256`() {
+        val digest = "a".repeat(64)
+        val json = """
+            {
+              "tag_name": "v0.0.22",
+              "body": "修复 \"引号\" 与\n换行",
+              "assets": [
+                {"name": "app-debug.apk", "size": 123, "digest": "sha256:${"b".repeat(64)}"},
+                {"name": "app-release.apk", "size": 456, "digest": "sha256:$digest"}
+              ]
+            }
+        """.trimIndent()
+        val latest = UpdateChecker.parseLatest(json)
+        assertEquals("v0.0.22", latest?.tag)
+        assertEquals(22, latest?.versionCode)
+        assertEquals("修复 \"引号\" 与\n换行", latest?.notes)
+        assertEquals(456L, latest?.sizeBytes)
+        assertEquals(digest, latest?.sha256)
+    }
+
+    @Test
+    fun `解析 GitHub Release JSON 缺少资产或 digest 时安全降级`() {
+        val latest = UpdateChecker.parseLatest("""{"tag_name":"v0.0.3","body":"","assets":[]}""")
+        assertEquals("v0.0.3", latest?.tag)
+        assertEquals(0L, latest?.sizeBytes)
+        assertEquals(null, latest?.sha256)
+        assertEquals(null, UpdateChecker.parseLatest("not json"))
+    }
+
+    @Test
+    fun `sha256 不匹配时不算下完`() {
+        val apk = newFakeApk()
+        try {
+            val actual = UpdateChecker.sha256Hex(apk)
+            assertTrue(actual != null && actual.length == 64)
+            assertTrue(UpdateChecker.isCompleteApk(apk, expectedSize = apk.length(), expectedSha256 = actual))
+            assertTrue(!UpdateChecker.isCompleteApk(apk, expectedSize = apk.length(), expectedSha256 = "0".repeat(64)))
+            // 摘要未知（fallback 路径）时只校验魔数与大小
+            assertTrue(UpdateChecker.isCompleteApk(apk, expectedSize = apk.length(), expectedSha256 = null))
+        } finally {
+            apk.delete()
+        }
+    }
+
     /** 造一个"够大且以 PK 开头"的假 APK，避免测试依赖真实构建产物 */
     private fun newFakeApk(): File {
         val apk = File.createTempFile("good", ".apk")

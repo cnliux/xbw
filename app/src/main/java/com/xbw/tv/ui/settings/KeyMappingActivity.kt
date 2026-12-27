@@ -1,5 +1,6 @@
 package com.xbw.tv.ui.settings
 
+import android.annotation.SuppressLint
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
@@ -283,8 +284,10 @@ class KeyMappingActivity : AppCompatActivity() {
             KeySettings.playerLabel(selectedPlayer), btn.label))
     }
 
+    @SuppressLint("GestureBackNavigation")
     private fun acceptPhysical(code: Int, target: GameButton) {
         if (MotionKeyBridge.isIgnorableSystemKey(code)) return
+        // 捕获模式下按 BACK = 取消绑定（不是拦截系统返回）
         if (code == KeyEvent.KEYCODE_BACK) {
             stopCapture("已取消")
             return

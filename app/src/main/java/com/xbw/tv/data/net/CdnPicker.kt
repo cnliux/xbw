@@ -1,6 +1,7 @@
 package com.xbw.tv.data.net
 
 import android.util.Log
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -64,7 +65,7 @@ object CdnPicker {
                     val url = prefix + PROBE_SAMPLE
                     val ms = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
                         val t0 = System.currentTimeMillis()
-                        val len = runCatching { HttpFetcher.headContentLength(url) }
+                        val len = runSuspendCatching { HttpFetcher.headContentLength(url) }
                             .getOrDefault(-1L)
                         if (len < PROBE_MIN_BYTES) null else System.currentTimeMillis() - t0
                     }

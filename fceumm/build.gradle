@@ -7,10 +7,10 @@ plugins {
 
 android {
     namespace 'com.xbw.tv.core.fceumm'
-    compileSdk 34
+    compileSdk 37
 
     defaultConfig {
-        minSdk 21
+        minSdk 23
         ndk {
             abiFilters rootProject.ext.appAbis
         }
@@ -31,7 +31,7 @@ android {
     }
 
     // 核心是 GPL：源码位置随包声明（合规习惯，方便审计）
-    packagingOptions {
+    packaging {
         jniLibs { useLegacyPackaging = false }
     }
 }

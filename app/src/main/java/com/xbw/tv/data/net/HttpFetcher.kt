@@ -1,5 +1,7 @@
 package com.xbw.tv.data.net
 
+import com.xbw.tv.util.runSuspendCatching
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -37,7 +39,11 @@ object HttpFetcher {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/124.0.0.0 Safari/537.36"
 
+    /** 大文件下载（支持 Range 续传）最多尝试次数 */
     const val MAX_RETRY = 6
+
+    /** 页面/文本抓取最多尝试次数：4 次退避 600+1200+2400ms，避免 TV 上失败等太久 */
+    private const val FETCH_MAX_RETRY = 4
 
     class FetchException(
         val httpCode: Int = -1,
@@ -76,7 +82,7 @@ object HttpFetcher {
      */
     suspend fun fetchHtml(url: String, allowEmpty: Boolean = false): String = withContext(Dispatchers.IO) {
         var lastError: Throwable? = null
-        repeat(MAX_RETRY) { attempt ->
+        repeat(FETCH_MAX_RETRY) { attempt ->
             try {
                 return@withContext execute(url, allowEmpty)
             } catch (e: FetchException) {
@@ -84,13 +90,13 @@ object HttpFetcher {
                 // 408/429 属于"换个时间可能成功"，仍按可重试处理
                 if (e.httpCode in 400..499 && e.httpCode != 408 && e.httpCode != 429) throw e
                 lastError = e
-                if (attempt < MAX_RETRY - 1) {
+                if (attempt < FETCH_MAX_RETRY - 1) {
                     // 指数退避：600ms → 1.2s → 2.4s
                     delay(600L * (1L shl attempt))
                 }
             } catch (e: IOException) {
                 lastError = e
-                if (attempt < MAX_RETRY - 1) {
+                if (attempt < FETCH_MAX_RETRY - 1) {
                     // 指数退避：600ms → 1.2s → 2.4s
                     delay(600L * (1L shl attempt))
                 }
@@ -99,7 +105,7 @@ object HttpFetcher {
         throw FetchException(
             httpCode = (lastError as? FetchException)?.httpCode ?: -1,
             cause0 = lastError,
-            message = "请求失败（已重试 $MAX_RETRY 次）：${lastError?.message}"
+            message = "请求失败（已重试 $FETCH_MAX_RETRY 次）：${lastError?.message}"
         )
     }
 
@@ -159,6 +165,8 @@ object HttpFetcher {
                     }
                     dest.isFile && dest.length() > 0
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 runCatching { dest.delete() }
                 false
@@ -308,7 +316,7 @@ object HttpFetcher {
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .build()
-        val ranged = runCatching {
+        val ranged = runSuspendCatching {
             val req = Request.Builder().url(url).get()
                 .header("User-Agent", UA)
                 .header("Range", "bytes=0-0")

@@ -129,15 +129,21 @@ class LobbyViewModel(
         val target = currentPage
         currentCategory = category
         loadJob?.cancel()
+        // 内存缓存同步读：有缓存时直接进入 Content，不闪一下 Loading
+        val memCached = when (category) {
+            is LobbyCategory.BuiltIn -> repo.peekCache(category.category, target)
+            is LobbyCategory.Plugin -> repo.peekPluginCache(category.source.id, target)
+        }
         loadJob = viewModelScope.launch {
-            _state.value = State.Loading
             // 1) 先给内存/磁盘缓存
-            val cached = cachedFor(category, target)
-            if (!cached?.items.isNullOrEmpty()) {
+            val cached = memCached ?: cachedFor(category, target)
+            if (cached != null && cached.items.isNotEmpty()) {
                 _state.value = State.Content(
-                    cached!!.items, true, cached.page, cached.maxPage.coerceAtLeast(cached.page),
+                    cached.items, true, cached.page, cached.maxPage.coerceAtLeast(cached.page),
                     fetchedAt = cached.fetchedAt
                 )
+            } else {
+                _state.value = State.Loading
             }
             // 2) 强制联网刷新（RECENT 分类走本地）
             _state.value = if (_state.value is State.Content)
@@ -186,11 +192,11 @@ class LobbyViewModel(
         pageJob = viewModelScope.launch {
             // 1) 缓存先行：该页有缓存就先整页切换，避免翻页白屏
             val cached = cachedFor(cat, target)
-            val hitCache = !cached?.items.isNullOrEmpty()
+            val hitCache = cached != null && cached.items.isNotEmpty()
             currentPage = target   // 立刻记住目标页：加载中途退到游戏再回来也回这里
-            _state.value = if (hitCache) {
+            _state.value = if (hitCache && cached != null) {
                 State.Content(
-                    cached!!.items, true, target,
+                    cached.items, true, target,
                     cur.maxPage.coerceAtLeast(target), fetchedAt = cached.fetchedAt
                 )
             } else {

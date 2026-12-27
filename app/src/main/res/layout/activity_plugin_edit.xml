@@ -11,6 +11,7 @@
         android:padding="16dp">
 
         <EditText
+            android:importantForAutofill="no"
             android:id="@+id/et_name"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -21,6 +22,7 @@
             android:textSize="16sp" />
 
         <EditText
+            android:importantForAutofill="no"
             android:id="@+id/et_url"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -47,6 +49,7 @@
             android:orientation="horizontal" />
 
         <EditText
+            android:importantForAutofill="no"
             android:id="@+id/et_cover_base"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -66,6 +69,7 @@
             android:textSize="13sp" />
 
         <EditText
+            android:importantForAutofill="no"
             android:id="@+id/et_rom_base"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

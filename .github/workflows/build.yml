@@ -3,24 +3,36 @@ name: Build APK
 on:
   push:
     branches: [master]     # 推 master 自动出包（Release tag = v<自动递增的 patch 版本>）
+  pull_request:
+    branches: [master]     # PR 只跑单测/lint/assembleDebug，不发布 Release
   workflow_dispatch:       # 也可手动触发（Actions 页 → Build APK → Run workflow）
 
-# 版本从 latest release 递增：并发构建会算出同一个 patch，必须串行
+# 版本从 latest release 递增：并发构建会算出同一个 patch，必须串行；
+# PR 之间可以互相取消，避免排队。
 concurrency:
-  group: xbw-release-version
-  cancel-in-progress: false
+  group: xbw-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
       contents: write   # 创建 Release 并挂 APK 附件
     steps:
       - uses: actions/checkout@v4
 
       # vendor/ 是独立 git 仓库、被 .gitignore 排除，checkout 后没有核心源码。
-      # 这里按本地锁定的 commit 从上游精确还原（两个仓库本地均无改动）。
+      # 按本地锁定的 commit 从上游精确还原；缓存命中时跳过 6 次 clone。
+      - name: Cache vendor cores
+        id: vendor-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+
       - name: Restore vendor cores (pinned)
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p vendor
           git init -q vendor/fbneo && git -C vendor/fbneo remote add origin https://github.com/libretro/fbneo.git
@@ -47,15 +59,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       # runner 预装 Android SDK（ANDROID_HOME=/usr/local/lib/android/sdk），
       # android-actions/setup-android@v3 在 cmdline-tools 16.0 上装废弃 tools 包必炸，弃用
-      - name: Install NDK / CMake
+      - name: Install SDK platform / NDK / CMake
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;37.0.0" \
+            "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
 
       - name: Restore release signing from secrets
+        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_B64: ${{ secrets.XBW_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.XBW_STORE_PASSWORD }}
@@ -86,6 +102,7 @@ jobs:
       # 之后 latest 存在就照常递增（0.0.17 -> 0.0.18 ...）。
       - name: Resolve version
         id: ver
+        if: github.event_name != 'pull_request'
         env:
           BASE_VERSION: "0.0.17"
         run: |
@@ -107,15 +124,25 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Build debug + release APK
+      # 质量门禁：单测 + lint 必须先过，再打包
+      - name: Unit tests + lint
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew :app:assembleDebug :app:assembleRelease \
-            -PappVersion="${{ steps.ver.outputs.version }}" --no-daemon --stacktrace
+          ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
+
+      - name: Build APKs
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          else
+            ./gradlew :app:assembleDebug :app:assembleRelease \
+              -PappVersion="${{ steps.ver.outputs.version }}" --no-daemon --stacktrace
+          fi
 
       # Release 附件是原始文件（不 zip），Releases 页直接下载 .apk
       - name: Publish APKs to Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}

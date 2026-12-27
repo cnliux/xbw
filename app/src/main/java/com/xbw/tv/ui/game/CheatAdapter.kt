@@ -1,5 +1,6 @@
 package com.xbw.tv.ui.game
 
+import android.annotation.SuppressLint
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -34,6 +35,7 @@ class CheatAdapter(
 
     private var rows: List<Row> = emptyList()
 
+    @SuppressLint("NotifyDataSetChanged")
     fun submit(list: List<Row>) {
         rows = list
         notifyDataSetChanged()

@@ -6,6 +6,7 @@ import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.net.SiteConfig
 import com.xbw.tv.data.plugin.AesChallenge
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -599,7 +600,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
                 val tmp = File(biosDir, "$bios.part.$i.$token")
                 // 必须真的是 ZIP 才算成功：镜像挂掉时回一页 HTML（域名出售页）
                 // 往往比 2MB 的真 BIOS 先下完，只看"有响应"会让错误页抢跑胜出
-                val ok = runCatching {
+                val ok = runSuspendCatching {
                     HttpFetcher.tryGetFile(url, tmp, timeoutSec = 30) &&
                         tmp.length() > 16 && isZipFile(tmp)
                 }.getOrDefault(false)
@@ -904,7 +905,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
     /** PK 头则解 zip（取最大文件——站点 zip 里就一个 rom），否则原样使用。
      *  站点 zip 文件名多为 GBK 编码，java.util.zip 会 MALFORMED，
      *  改用 commons-compress 按 GBK 解码（带 UTF-8 标志的条目自动走 UTF-8）。 */
-    private fun unwrapZip(dir: File, raw: File): File? {
+    internal fun unwrapZip(dir: File, raw: File): File? {
         val head = ByteArray(4)
         FileInputStream(raw).use { if (it.read(head) < 4) return null }
         val isZip = head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte() &&
@@ -966,7 +967,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
      * commons-compress 自带 LZMA2 解码器，纯 LZMA 封装由 xz 兜底；
      * 加密或稀有编码器会抛异常，按加载失败处理。
      */
-    private fun unwrap7z(dir: File, raw: File): File? {
+    internal fun unwrap7z(dir: File, raw: File): File? {
         var best: File? = null
         var bestSize = -1L
         try {

@@ -23,6 +23,7 @@ class CategoryChipAdapter(
 
     /** 当前选中的分类 key（选中的芯片高亮为品牌色） */
     var selectedId: String = ""
+        @SuppressLint("NotifyDataSetChanged")
         set(value) {
             if (field != value) {
                 field = value

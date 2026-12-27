@@ -15,13 +15,16 @@ import com.xbw.tv.R
 import com.xbw.tv.data.net.CdnPicker
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.databinding.DialogUpdateBinding
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 
 /** 一个可安装的新版本 */
 data class UpdateInfo(
@@ -33,7 +36,9 @@ data class UpdateInfo(
      * 第一个是最快的，下载失败就顺位换下一个，见 [UpdateChecker.pickSources]。
      */
     val sources: List<UpdateChecker.Source>,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    /** GitHub API 资产 digest（sha256 十六进制）；旧接口/降级路径拿不到时为 null */
+    val sha256: String? = null
 ) {
     /** 最快那个源的直链，仅用于日志/展示 */
     val downloadUrl: String get() = sources.first().url(tag)
@@ -70,6 +75,12 @@ object UpdateChecker {
      * 所以"谁先应答谁当主力"，只给后来的一个短暂翻盘机会。
      */
     private const val PROBE_GRACE_MS = 1_500L
+
+    /** 探活结果缓存时长：同一网络下 30 分钟内不重复探 8 个源 */
+    private const val PROBE_CACHE_MS = 30 * 60 * 1000L
+
+    @Volatile
+    private var probeCache: Pair<Long, List<Source>>? = null
 
     /** 候选下载源。[prefix] 拼在 `/$OWNER/$REPO/releases/download/$tag/$ASSET_NAME` 前面 */
     data class Source(val name: String, val prefix: String) {
@@ -124,35 +135,64 @@ object UpdateChecker {
         if (latest.versionCode <= currentVersion) return@withContext null
         val sources = pickSources(latest.tag)
         Log.i(TAG, "update available: ${latest.tag} (cur=$currentVersion) via ${sources.first().name}")
-        UpdateInfo(latest.tag, latest.versionCode, latest.notes, sources, latest.sizeBytes)
+        UpdateInfo(latest.tag, latest.versionCode, latest.notes, sources, latest.sizeBytes, latest.sha256)
     }
 
-    private class Latest(val tag: String, val versionCode: Int, val notes: String, val sizeBytes: Long)
+    internal data class Latest(
+        val tag: String,
+        val versionCode: Int,
+        val notes: String,
+        val sizeBytes: Long,
+        val sha256: String?
+    )
 
-    /** 先走 API（能拿到 release notes 与资产大小），失败退回 latest 页 302 里的 tag */
+    /**
+     * 解析 GitHub Release API 的 JSON。用 org.json 而不是正则：release notes 里
+     * 经常有转义引号/换行/emoji，正则很容易截断或匹配失败。
+     */
+    internal fun parseLatest(text: String): Latest? = runCatching {
+        val json = JSONObject(text)
+        val tag = json.optString("tag_name").trim().takeIf { it.isNotEmpty() } ?: return@runCatching null
+        val notes = json.optString("body", "")
+        var size = 0L
+        var sha256: String? = null
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                if (a.optString("name") == ASSET_NAME) {
+                    size = a.optLong("size", 0L)
+                    sha256 = a.optString("digest", "")
+                        .takeIf { it.startsWith("sha256:", ignoreCase = true) }
+                        ?.substringAfter(':')
+                        ?.lowercase()
+                        ?.takeIf { it.length == 64 }
+                    break
+                }
+            }
+        }
+        Latest(tag, versionOf(tag), notes.trim(), size, sha256)
+    }.getOrNull()
+
+    /** 先走 API（能拿到 release notes、资产大小与 sha256），失败退回 latest 页 302 里的 tag */
     private suspend fun fetchLatest(): Latest? {
-        val api = runCatching {
+        val api = runSuspendCatching {
             val text = HttpFetcher.fetchText(
                 API_LATEST,
                 headers = mapOf("Accept" to "application/vnd.github+json")
             )
-            val tag = Regex("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-            val notes = Regex("\"body\"\\s*:\\s*\"(.*?)\"\\s*,\\s*\"")
-                .find(text)?.groupValues?.get(1).orEmpty()
-            val size = Regex("\"name\"\\s*:\\s*\"$ASSET_NAME\".*?\"size\"\\s*:\\s*(\\d+)", RegexOption.DOT_MATCHES_ALL)
-                .find(text)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-            tag?.let { Latest(it, versionOf(it), notes.replace("\\r\\n", "\n").trim(), size) }
+            parseLatest(text)
         }.getOrNull()
         if (api != null) return api
 
-        val tag = runCatching {
+        val tag = runSuspendCatching {
             // 不带 Accept 头，让 OkHttp 跟完 302，最终 URL 形如 .../releases/tag/v0.0.1
             val finalUrl = HttpFetcher.fetchRedirectTarget(
                 "https://github.com/$OWNER/$REPO/releases/latest"
             )
             Regex("/releases/tag/([^/?#]+)$").find(finalUrl)?.groupValues?.get(1)
         }.getOrNull() ?: return null
-        return Latest(tag, versionOf(tag), "", 0L)
+        return Latest(tag, versionOf(tag), "", 0L, null)
     }
 
     /**
@@ -181,34 +221,40 @@ object UpdateChecker {
      * 之后就按已有数据排序；探不出来的源排在最后当兜底（真下载时仍可能成功，
      * 例如不支持 Range/HEAD 的镜像）。
      */
-    private suspend fun pickSources(tag: String): List<Source> = coroutineScope {
-        val alive = Channel<Pair<Source, Long>>(Channel.UNLIMITED)
-        val probes = SOURCES.map { src ->
-            launch(Dispatchers.IO) {
-                val ms = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
-                    val t0 = System.currentTimeMillis()
-                    val len = runCatching { HttpFetcher.headContentLength(src.url(tag)) }
-                        .getOrDefault(-1L)
-                    if (len < 0) null else System.currentTimeMillis() - t0
+    private suspend fun pickSources(tag: String): List<Source> {
+        val now = System.currentTimeMillis()
+        probeCache?.let { (at, list) ->
+            if (now - at < PROBE_CACHE_MS && list.isNotEmpty()) return list
+        }
+        return coroutineScope {
+            val alive = Channel<Pair<Source, Long>>(Channel.UNLIMITED)
+            val probes = SOURCES.map { src ->
+                launch(Dispatchers.IO) {
+                    val ms = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
+                        val t0 = System.currentTimeMillis()
+                        val len = runSuspendCatching { HttpFetcher.headContentLength(src.url(tag)) }
+                            .getOrDefault(-1L)
+                        if (len < 0) null else System.currentTimeMillis() - t0
+                    }
+                    if (ms == null) Log.i(TAG, "source ${src.name} slow/dead (>${PROBE_TIMEOUT_MS}ms)")
+                    else alive.send(src to ms)
                 }
-                if (ms == null) Log.i(TAG, "source ${src.name} slow/dead (>${PROBE_TIMEOUT_MS}ms)")
-                else alive.send(src to ms)
             }
-        }
-        val collected = mutableListOf<Pair<Source, Long>>()
-        val first = withTimeoutOrNull(PROBE_TIMEOUT_MS + PROBE_GRACE_MS) { alive.receive() }
-        if (first != null) {
-            collected += first
-            // 宽限期内谁先到就收，收满或到期即止
-            withTimeoutOrNull(PROBE_GRACE_MS) {
-                while (true) collected += alive.receive()
+            val collected = mutableListOf<Pair<Source, Long>>()
+            val first = withTimeoutOrNull(PROBE_TIMEOUT_MS + PROBE_GRACE_MS) { alive.receive() }
+            if (first != null) {
+                collected += first
+                // 宽限期内谁先到就收，收满或到期即止
+                withTimeoutOrNull(PROBE_GRACE_MS) {
+                    while (true) collected += alive.receive()
+                }
             }
+            probes.forEach { it.cancel() }
+            alive.close()
+            Log.i(TAG, "source order: " + (collected.sortedBy { it.second }.joinToString { "${it.first.name} ${it.second}ms" }
+                .ifEmpty { "none alive, fallback to declaration order" }))
+            rankSources(collected, SOURCES).also { probeCache = now to it }
         }
-        probes.forEach { it.cancel() }
-        alive.close()
-        Log.i(TAG, "source order: " + (collected.sortedBy { it.second }.joinToString { "${it.first.name} ${it.second}ms" }
-            .ifEmpty { "none alive, fallback to declaration order" }))
-        rankSources(collected, SOURCES)
     }
 
     /**
@@ -253,7 +299,7 @@ object UpdateChecker {
                 binding.updateStatus.text = activity.getString(
                     R.string.update_downloading_from_fmt, src.name
                 )
-                val ok = runCatching {
+                val ok = runSuspendCatching {
                     HttpFetcher.downloadToFile(
                         src.url(info.tag), dest,
                         onProgress = { done, total ->
@@ -267,7 +313,7 @@ object UpdateChecker {
                             }
                         }
                     )
-                }.isSuccess && isCompleteApk(dest, info.sizeBytes)
+                }.isSuccess && isCompleteApk(dest, info.sizeBytes, info.sha256)
                 if (ok) {
                     installedFrom = src.name
                     break
@@ -299,11 +345,35 @@ object UpdateChecker {
      * 一句"解析失败"，还不如当场换源重下。所以既看 APK 魔数，也对齐 API 报的资产大小。
      *
      * @param expectedSize API 给的资产字节数；0 = 未知（走了 fallback 查 tag），跳过大小校验
+     * @param expectedSha256 API 给的资产 sha256；null = 未知，跳过摘要校验
      */
-    internal fun isCompleteApk(file: File, expectedSize: Long = 0L): Boolean {
+    internal fun isCompleteApk(
+        file: File,
+        expectedSize: Long = 0L,
+        expectedSha256: String? = null
+    ): Boolean {
         if (!looksLikeApk(file)) return false
-        return expectedSize <= 0L || file.length() == expectedSize
+        if (expectedSize > 0L && file.length() != expectedSize) return false
+        if (!expectedSha256.isNullOrBlank()) {
+            val actual = sha256Hex(file) ?: return false
+            if (!actual.equals(expectedSha256, ignoreCase = true)) return false
+        }
+        return true
     }
+
+    /** 文件 SHA-256（小写十六进制）；读失败返回 null */
+    internal fun sha256Hex(file: File): String? = runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { ins ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
 
     /**
      * 镜像偶尔在 200 响应里塞 HTML 错误页；这种文件交给系统安装器只会得到一句

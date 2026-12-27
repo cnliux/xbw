@@ -1,5 +1,6 @@
 package com.xbw.tv.ui.plugin
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.view.LayoutInflater
 import android.view.ViewGroup
@@ -16,6 +17,7 @@ class PluginAdapter(
 
     private var items: List<PluginSource> = emptyList()
 
+    @SuppressLint("NotifyDataSetChanged")
     fun submit(list: List<PluginSource>) {
         items = list
         notifyDataSetChanged()

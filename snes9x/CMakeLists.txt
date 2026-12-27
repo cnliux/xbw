@@ -59,5 +59,7 @@ target_link_libraries(snes9x PRIVATE z)
 target_link_options(snes9x PRIVATE
   "-Wl,--version-script=${CORE_DIR}/libretro/link.T"
   "-Wl,--gc-sections"
+  "-Wl,--icf=all"
+  "-Wl,--pack-dyn-relocs=android"
   "-Wl,-z,max-page-size=16384"
   "-Wl,--strip-debug")

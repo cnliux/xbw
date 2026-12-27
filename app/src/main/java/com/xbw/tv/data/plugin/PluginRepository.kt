@@ -7,6 +7,7 @@ import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.net.CdnPicker
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.usb.UsbScanner
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -153,12 +154,12 @@ object PluginRepository {
             if (!force) memCache[src.id]?.let { return@withLock it } else memCache.remove(src.id)
             val app = context.applicationContext
             val items = if (src.dirBootstrap) {
-                runCatching { loadDir(app, src) }.getOrElse {
+                runSuspendCatching { loadDir(app, src) }.getOrElse {
                     Log.w(TAG, "dir bootstrap ${src.id} failed: ${it.message}")
                     loadDirFromCache(app, src)
                 }
             } else {
-                val xml = runCatching { readXml(app, src, force) }.getOrElse {
+                val xml = runSuspendCatching { readXml(app, src, force) }.getOrElse {
                     Log.w(TAG, "fetch ${src.id} failed: ${it.message}")
                     readCache(app, src.listUrl)
                 }
@@ -202,7 +203,7 @@ object PluginRepository {
         Log.i(TAG, "dir ${src.id}: base=$dirBase listing=${dirEntries.size} xml=${xmlEntry?.url}")
         val items: List<GameItem>
         if (xmlEntry != null) {
-            val xml = runCatching { AesChallenge.fetch(xmlEntry.url, jar) }.getOrElse {
+            val xml = runSuspendCatching { AesChallenge.fetch(xmlEntry.url, jar) }.getOrElse {
                 Log.w(TAG, "gamelist fetch failed ${src.id}: ${it.message}")
                 readCache(context, src.listUrl)
             }
@@ -264,7 +265,7 @@ object PluginRepository {
         val all = mutableListOf<GameItem>()
         val seen = HashSet<String>()
         for (src in list) {
-            val items = runCatching { load(context, src) }.getOrElse {
+            val items = runSuspendCatching { load(context, src) }.getOrElse {
                 Log.w(TAG, "source ${src.id} skipped: ${it.message}")
                 emptyList()
             }
@@ -311,7 +312,7 @@ object PluginRepository {
             if (memCache.containsKey(src.id)) continue
             val f = cacheFile(app, src.listUrl)
             if (f.isFile && f.length() > 0L) continue
-            runCatching { load(app, src) }
+            runSuspendCatching { load(app, src) }
                 .onSuccess { loaded++ }
                 .onFailure { failed++; Log.w(TAG, "warm ${src.id} failed: ${it.message}") }
         }
@@ -450,14 +451,14 @@ object PluginRepository {
     suspend fun cookieFor(src: PluginSource): String? {
         val jar = jarFor(src.id)
         jar[AesChallenge.COOKIE]?.let { return it }
-        runCatching {
+        runSuspendCatching {
             AesChallenge.fetch(src.effectiveListUrl, jar)
         }.onFailure { Log.w(TAG, "cookie solve failed for ${src.id}: ${it.message}") }
         // 清单（尤其 http 直链 xml）经常免挑战，ROM/zip 仍要 __test。
         // 对源目录发一次探活，逼出挑战页并写入 jar；探活 404 也没关系。
         if (jar[AesChallenge.COOKIE] == null) {
             val probe = src.baseDir.trimEnd('/') + "/.xbw_cookie"
-            runCatching {
+            runSuspendCatching {
                 AesChallenge.fetch(probe, jar)
             }.onFailure { Log.w(TAG, "cookie probe failed for ${src.id}: ${it.message}") }
         }
@@ -479,7 +480,7 @@ object PluginRepository {
             jar = cookieJars[src.id]
         }
         val destForAttempt = dest
-        runCatching {
+        runSuspendCatching {
             HttpFetcher.downloadToFile(url, destForAttempt, headers = cookieHeader(jar))
         }.getOrElse { _ ->
             // 可能 cookie 过期/被换：重新解一次再试，再不行就把原错误抛出去
@@ -546,7 +547,7 @@ object PluginRepository {
         for ((src, group) in grouped) {
             val srcId = src.id
             val jar = jarFor(srcId)
-            if (jar[AesChallenge.COOKIE] == null) runCatching {
+            if (jar[AesChallenge.COOKIE] == null) runSuspendCatching {
                 AesChallenge.fetch(src.effectiveListUrl, jar)
             }.onFailure { Log.w(TAG, "cover cookie solve failed $srcId: ${it.message}") }
             val cookie = jar[AesChallenge.COOKIE]
@@ -668,7 +669,7 @@ object PluginRepository {
         val done = Channel<String?>(urls.size)
         val jobs = urls.map { url ->
             launch(Dispatchers.IO) {
-                val body = runCatching { HttpFetcher.fetchText(url) }
+                val body = runSuspendCatching { HttpFetcher.fetchText(url) }
                     .getOrNull()?.takeIf { looksLikeXml(it) }
                 done.send(body)
             }

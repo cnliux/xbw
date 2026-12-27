@@ -1,6 +1,7 @@
 package com.xbw.tv.data.net
 
 import android.util.Log
+import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.URLEncoder
@@ -104,7 +105,7 @@ object CheatLibrary {
         platform: CheatPlatform,
         names: List<String>,
         cacheDir: File,
-    ): List<CheatParser.Cheat> = runCatching {
+    ): List<CheatParser.Cheat> = runSuspendCatching {
         val sys = systemDir(platform) ?: return emptyList()
         val variants = expandNames(names)
         if (variants.isEmpty()) return emptyList()
