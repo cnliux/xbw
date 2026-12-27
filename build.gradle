@@ -1,10 +1,18 @@
 // 顶层构建脚本：固定插件版本，保证任何机器上 clone 下来都能编译
 buildscript {
     repositories {
-        maven { url "https://maven.aliyun.com/repository/google" }
-        maven { url "https://maven.aliyun.com/repository/central" }
-        google()
-        mavenCentral()
+        // 与 settings.gradle 保持一致：CI 海外 runner 优先官方源，避免阿里云镜像偶发 502
+        if (System.getenv("GITHUB_ACTIONS") == "true") {
+            google()
+            mavenCentral()
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/central" }
+        } else {
+            maven { url "https://maven.aliyun.com/repository/google" }
+            maven { url "https://maven.aliyun.com/repository/central" }
+            google()
+            mavenCentral()
+        }
     }
     dependencies {
         // AGP 9.0~9.5 内置 Kotlin 默认带 KGP 2.2.10；显式声明 2.5.0 对齐 Kotlin 2.5 工具链
