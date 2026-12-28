@@ -10,6 +10,7 @@ import androidx.annotation.RequiresApi
 import com.xbw.tv.core.CoreRouter
 import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.model.GameItem
+import com.xbw.tv.data.plugin.GamelistParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -22,7 +23,9 @@ import java.io.File
  *  - 不递归太深（[MAX_DEPTH]）、不扫隐藏目录、不跟符号链接绕圈；
  *  - 条目 id 用「usb-<绝对路径 hash>」，重进收藏/最近记录也能按路径找回；
  *  - 扫出来的平台由扩展名推断（[platformOf]），进核心直接用 [CoreRouter.coreForPlatform]
- *    选的 libretro 核心，跟站内游戏一个入口。
+ *    选的 libretro 核心，跟站内游戏一个入口；
+ *  - 同目录的 gamelist.xml（EmuELEC/EmulationStation）优先提供 `<name>`/`<image>`/
+ *    `<video>`/`<genre>`，没有清单或未命中的条目回退文件名。
  *
  * 目录来源两层都试：StorageManager 的 removable+已挂载卷（API 24+ 能列出来），
  * 以及 /storage 下的挂载根目录（SD/部分盒子的 U盘不在 removable 列表里）。
@@ -128,31 +131,57 @@ object UsbScanner {
         }
     }
 
+    private data class GamelistMeta(
+        val name: String,
+        val image: File?,
+        val video: File?,
+        val genre: String
+    )
+
     private fun scanVolume(vol: VolumeInfo): List<GameItem> {
         if (!vol.mounted) return emptyList()
-        val root = File(vol.root)
+        return scanRoot(File(vol.root))
+    }
+
+    /**
+     * 扫描一个挂载根目录。EmuELEC/EmulationStation 的 gamelist.xml 按目录读取：
+     * 先解析本目录的清单，再处理 ROM，这样同目录的条目能拿到 `<name>`/`<image>`/
+     * `<video>`/`<genre>`；父目录的清单先于子目录入栈，跨目录引用也能命中。
+     */
+    internal fun scanRoot(root: File): List<GameItem> {
         if (!root.isDirectory || !root.canRead()) return emptyList()
         val out = ArrayList<GameItem>()
+        val gamelist = HashMap<String, GamelistMeta>()
         val stack = ArrayDeque<Pair<File, Int>>()
         stack.addLast(root to 0)
         while (stack.isNotEmpty() && out.size < MAX_ENTRIES) {
             val (dir, depth) = stack.removeLast()
             if (depth > MAX_DEPTH) continue
             val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            children.firstOrNull { it.isFile && it.name.equals("gamelist.xml", ignoreCase = true) }
+                ?.let { loadGamelist(it, dir, gamelist) }
             for (f in children.sortedBy { it.name.lowercase() }) {
                 if (out.size >= MAX_ENTRIES) break
                 if (f.isDirectory) {
                     if (!f.name.startsWith(".")) stack.addLast(f to (depth + 1))
                 } else {
                     val platform = platformOf(f.name) ?: continue
+                    val meta = gamelist[pathKey(f)]
+                    val title = meta?.name?.takeIf { it.isNotBlank() }
+                        ?: f.name.substringBeforeLast('.').ifBlank { f.name }
+                    val tags = listOfNotNull(
+                        meta?.genre?.takeIf { it.isNotBlank() },
+                        GameCategory.fromKey(platform).title
+                    )
                     out += GameItem(
                         id = "usb-" + java.util.UUID.nameUUIDFromBytes(f.absolutePath.toByteArray())
                             .toString().replace("-", "").take(12),
-                        name = f.name.substringBeforeLast('.').ifBlank { f.name },
-                        coverUrl = null,
+                        name = title,
+                        coverUrl = meta?.image?.toURI()?.toString(),
                         playUrl = "",
-                        tags = listOf(GameCategory.fromKey(platform).title),
+                        tags = tags,
                         source = GameItem.SOURCE_USB,
+                        videoUrl = meta?.video?.toURI()?.toString(),
                         platformKey = platform,
                         localPath = f.absolutePath,
                     )
@@ -161,6 +190,34 @@ object UsbScanner {
         }
         return out
     }
+
+    private fun loadGamelist(file: File, dir: File, out: MutableMap<String, GamelistMeta>) {
+        val xml = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return
+        val entries = runCatching {
+            GamelistParser.parse(xml.removePrefix("\uFEFF"))
+        }.getOrNull() ?: return
+        for (e in entries) {
+            val rom = resolveRelative(dir, e.path)
+            val image = e.image.takeIf { it.isNotBlank() }
+                ?.let { resolveRelative(dir, it) }?.takeIf { it.isFile }
+            val video = e.video.takeIf { it.isNotBlank() }
+                ?.let { resolveRelative(dir, it) }?.takeIf { it.isFile }
+            out[pathKey(rom)] = GamelistMeta(
+                name = e.name.trim(),
+                image = image,
+                video = video,
+                genre = e.genre.trim()
+            )
+        }
+    }
+
+    private fun resolveRelative(base: File, rel: String): File {
+        val clean = rel.trim().replace('\\', '/')
+        return if (clean.startsWith("/")) File(clean) else File(base, clean.removePrefix("./"))
+    }
+
+    private fun pathKey(f: File): String =
+        runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
 
     /** 扩展名 → 平台 key；只允许有原生核心的平台（无核心的扩展名一律跳过） */
     internal fun platformOf(fileName: String): String? {

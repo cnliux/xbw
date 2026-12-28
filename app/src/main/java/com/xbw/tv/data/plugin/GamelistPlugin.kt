@@ -141,7 +141,8 @@ object GamelistParser {
         val sortname: String,
         val image: String,
         val video: String,
-        val lang: String
+        val lang: String,
+        val genre: String = ""
     )
 
     fun parse(xml: String): List<Entry> {
@@ -153,6 +154,7 @@ object GamelistParser {
         val image = StringBuilder()
         val video = StringBuilder()
         val lang = StringBuilder()
+        val genre = StringBuilder()
         var cur = ""
         // 用 XmlPullParserFactory 而不是 android.util.Xml：后者在 JVM 单测里是
         // 未实现 stub，工厂在设备（JDK 内置实现）和单测（kxml2）上都能跑
@@ -167,7 +169,7 @@ object GamelistParser {
                     if (tag.equals("game", true)) {
                         inGame = true
                         path.setLength(0); name.setLength(0); sort.setLength(0)
-                        image.setLength(0); video.setLength(0); lang.setLength(0)
+                        image.setLength(0); video.setLength(0); lang.setLength(0); genre.setLength(0)
                     } else if (inGame) cur = tag.lowercase()
                 }
 
@@ -178,6 +180,7 @@ object GamelistParser {
                     "image" -> image.append(parser.text)
                     "video" -> video.append(parser.text)
                     "lang" -> lang.append(parser.text)
+                    "genre" -> genre.append(parser.text)
                 }
 
                 org.xmlpull.v1.XmlPullParser.END_TAG -> {
@@ -191,7 +194,8 @@ object GamelistParser {
                                 sortname = sort.toString().trim(),
                                 image = image.toString().trim(),
                                 video = video.toString().trim(),
-                                lang = lang.toString().trim()
+                                lang = lang.toString().trim(),
+                                genre = genre.toString().trim()
                             )
                         }
                     }
