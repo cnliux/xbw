@@ -13,6 +13,7 @@ import android.view.SurfaceHolder
 import android.view.View
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.xbw.tv.R
@@ -25,6 +26,7 @@ import com.xbw.tv.data.net.CheatCodec
 import com.xbw.tv.data.net.CheatLibrary
 import com.xbw.tv.data.net.CheatParser
 import com.xbw.tv.data.net.CheatPlatform
+import com.xbw.tv.data.settings.DisplaySettings
 import com.xbw.tv.data.update.UpdatePrompt
 import com.xbw.tv.databinding.ActivityNativeGameBinding
 import com.xbw.tv.input.GameButton
@@ -132,6 +134,10 @@ class NativeGameActivity : AppCompatActivity() {
     private var directPlatform: String? = null
     private var directCookie: String? = null
     private var localRomPath: String? = null
+    /** 核心上报的画面几何：base 宽高 + aspect_ratio（用于画面比例/整数缩放） */
+    private var baseW = 0
+    private var baseH = 0
+    private var coreAspect = 0f
 
     private var toolbarVisible = false
     private var paused = false
@@ -241,6 +247,7 @@ class NativeGameActivity : AppCompatActivity() {
         wireToolbar()
         wireCheatPanel()
         applyPanelSizes()
+        binding.root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyAspectRatio() }
         binding.hintBar.postDelayed(hideHintBar, HINT_BAR_MS)
 
         registerDeviceListener()
@@ -318,7 +325,10 @@ class NativeGameActivity : AppCompatActivity() {
                 if (!ok || stopped) return@withContext false
                 // 上次开着的金手指：核心一加载就恢复，不必等面板打开
                 restoreSavedCheats()
-                val av = core.avInfo()   // [w, h, fps*100, rate]
+                val av = core.avInfo()   // [w, h, fps*100, rate, aspect*1000]
+                baseW = av.getOrElse(0) { 0 }
+                baseH = av.getOrElse(1) { 0 }
+                coreAspect = av.getOrElse(4) { 0 } / 1000f
                 core.startAudio(if (av[3] > 0) av[3] else 44100)
                 core.setSurface(binding.gameSurface.holder.surface)
                 if (stopped) return@withContext false
@@ -332,6 +342,40 @@ class NativeGameActivity : AppCompatActivity() {
             binding.loadingOverlay.visibility = View.GONE
             binding.metaBadge.text = getString(R.string.game_meta_fmt, gameName, spec.coreName)
             binding.metaBadge.visibility = View.VISIBLE
+            applyAspectRatio()
+            autoLoadQuickState()
+        }
+    }
+
+    /** 按设置把 SurfaceView 缩放到目标比例并居中（根布局黑色背景自动留黑边） */
+    private fun applyAspectRatio() {
+        if (baseW <= 0 || baseH <= 0) return
+        val screenW = binding.root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val screenH = binding.root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val size = DisplaySettings.fitSize(
+            screenW, screenH, baseW, baseH, coreAspect, DisplaySettings.aspectMode(this)
+        )
+        val lp = binding.gameSurface.layoutParams
+        if (lp.width != size.width || lp.height != size.height) {
+            lp.width = size.width
+            lp.height = size.height
+            binding.gameSurface.layoutParams = lp
+        }
+    }
+
+    /** 进入游戏时按设置自动读取上次退出时保存的即时存档 */
+    private fun autoLoadQuickState() {
+        if (!DisplaySettings.autoLoadOnStart(this) || !stateFile.exists()) return
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { core.loadState(stateFile.readBytes()) }.getOrDefault(false)
+            }
+            if (ok) {
+                Log.i("NativeGame", "auto loaded quick state id=$gameId")
+                toast(getString(R.string.game_state_auto_loaded))
+            } else {
+                Log.w("NativeGame", "auto load quick state failed id=$gameId")
+            }
         }
     }
 
@@ -435,22 +479,24 @@ class NativeGameActivity : AppCompatActivity() {
             return
         }
         lifecycleScope.launch {
-            val bytes = withContext(Dispatchers.IO) { core.saveState() }
-            if (bytes == null) {
-                toast(getString(R.string.game_state_save_failed))
-                return@launch
-            }
-            // U盘进游戏时 roms/<id>/ 可能还不存在，直接 writeBytes 会抛 IOException 把页面崩掉
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    stateFile.parentFile?.mkdirs()
-                    stateFile.writeBytes(bytes)
-                }.isSuccess
-            }
+            val ok = saveQuickStateNow()
             toast(
-                if (ok) getString(R.string.game_state_saved_fmt, bytes.size / 1024)
+                if (ok) getString(R.string.game_state_saved_fmt, stateFile.length() / 1024)
                 else getString(R.string.game_state_save_failed)
             )
+        }
+    }
+
+    /** 存档到 quick.state；调用方负责提示。核心未运行/写盘失败返回 false。 */
+    private suspend fun saveQuickStateNow(): Boolean {
+        if (!core.running) return false
+        val bytes = withContext(Dispatchers.IO) { core.saveState() } ?: return false
+        // U盘进游戏时 roms/<id>/ 可能还不存在，直接 writeBytes 会抛 IOException 把页面崩掉
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                stateFile.parentFile?.mkdirs()
+                stateFile.writeBytes(bytes)
+            }.isSuccess
         }
     }
 
@@ -524,6 +570,7 @@ class NativeGameActivity : AppCompatActivity() {
     // ── 金手指面板 ─────────────────────────────────────────────────────
     private fun wireCheatPanel() {
         binding.cheatList.layoutManager = LinearLayoutManager(this)
+        binding.cheatList.setHasFixedSize(true)
         // 同大厅：item 动画与焦点缩放冲突会把行弄丢，直接关掉
         binding.cheatList.itemAnimator = null
         binding.cheatList.adapter = cheatAdapter
@@ -927,7 +974,21 @@ class NativeGameActivity : AppCompatActivity() {
             getString(R.string.game_exit_message_fmt, gameName),
             getString(R.string.game_exit_confirm),
             getString(R.string.game_exit_cancel)
-        ) { finish() }
+        ) { exitGame() }
+    }
+
+    /** 退出前按设置自动存档；存档完成后再 finish，避免页面销毁把协程取消。 */
+    private fun exitGame() {
+        if (!core.running || !DisplaySettings.autoSaveOnExit(this)) {
+            finish()
+            return
+        }
+        toast(getString(R.string.game_exit_saving))
+        lifecycleScope.launch {
+            val ok = saveQuickStateNow()
+            if (!ok) Log.w("NativeGame", "auto save on exit failed id=$gameId")
+            finish()
+        }
     }
 
     private fun toast(t: String) = Nav.toast(this, t)
@@ -973,7 +1034,7 @@ class NativeGameActivity : AppCompatActivity() {
     }
 
     private fun registerDeviceListener() {
-        runCatching { inputManager?.registerInputDeviceListener(deviceListener, handler) }
+        runCatching { inputManager?.registerInputDeviceListener(deviceListener, handler) }.onFailure { }
     }
 
     /** 记录/释放某设备按住的逻辑键（设备级状态，聚合时按位 OR） */
@@ -1030,7 +1091,7 @@ class NativeGameActivity : AppCompatActivity() {
         }
     }
 
-    private fun isLoading(): Boolean = binding.loadingOverlay.visibility == View.VISIBLE
+    private fun isLoading(): Boolean = binding.loadingOverlay.isVisible
 
     /** 系统 BACK 统一走 OnBackPressedDispatcher（targetSdk 36 预测性返回兼容） */
     private fun handleSystemBack() {
@@ -1097,7 +1158,7 @@ class NativeGameActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_DPAD_DOWN -> {
                 // 末行再按下：RecyclerView 会把搜索吞回自己肚子里，显式交给按钮
                 if (event.action == KeyEvent.ACTION_UP && focusIsLastCheatRow()) {
-                    if (binding.btnCheatAdd.visibility == View.VISIBLE) {
+                    if (binding.btnCheatAdd.isVisible) {
                         binding.btnCheatAdd.requestFocus()
                     } else {
                         binding.btnCheatOffAll.requestFocus()
@@ -1249,15 +1310,15 @@ class NativeGameActivity : AppCompatActivity() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
         binding.hintBar.removeCallbacks(hideHintBar)
-        runCatching { inputManager?.unregisterInputDeviceListener(deviceListener) }
+        runCatching { inputManager?.unregisterInputDeviceListener(deviceListener) }.onFailure { }
         // 关键：等加载流水线（含 IO 里的 loadCore/start）彻底结束后再 stop，
         // 否则 nativeStop 的 dlclose 会和正在跑的 retro_run / load_game 并发 → UAF 崩溃。
         val job = loadJob
         val c = core
         Thread({
-            runCatching { runBlocking { job?.join() } }
+            runCatching { runBlocking { job?.join() } }.onFailure { }
             // 收尾线程里异常必须自己兜住：裸抛会走默认 UncaughtHandler 直接崩进程
-            runCatching { c.stop() }   // nativeStop 内部先落 SRAM，再 join 线程、dlclose
+            runCatching { c.stop() }.onFailure { }   // nativeStop 内部先落 SRAM，再 join 线程、dlclose
         }, "XbwCoreStop").start()
         super.onDestroy()
     }

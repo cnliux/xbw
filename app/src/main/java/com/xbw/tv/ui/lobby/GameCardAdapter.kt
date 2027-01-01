@@ -105,8 +105,8 @@ class GameCardAdapter(
                     .load(item.coverUrl)
                     .placeholder(R.drawable.placeholder_cover)
                     .error(R.drawable.placeholder_cover)
-                    // 封面缓存一份足够：站点改版换图概率低，ALL 策略省流量
-                    .diskCacheStrategy(DiskCacheStrategy.ALL)
+                    // 封面缓存一份足够：站点改版换图概率低，AUTOMATIC 避免原图/变换图重复落盘
+                    .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
                     .centerCrop()
                     .into(cover)
             } else {

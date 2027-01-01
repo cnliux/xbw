@@ -45,4 +45,5 @@ include ':fbneo'
 include ':snes9x'
 include ':mgba'
 include ':genesis_plus_gx'
+include ':pcsx_rearmed'
 

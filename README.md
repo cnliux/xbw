@@ -51,7 +51,7 @@ minSdk 23（覆盖 Android 6.0+ 的绝大多数盒子）。debug 包名带 `.deb
 | 搜索（GET /search?name=…&page=1，只显示有原生核心的平台） | 大厅右上 | `SearchActivity` / `CoreRouter` / `GameRepository.filterPlayable` + Room `game_platform` |
 | 拼音首字母搜索（本地索引：站点不支持拼音，见 docs §2.9） | 搜索页输字母 | `PinyinSearchIndexer` / `Pinyin` / Room `search_index` |
 | 收藏（卡片长按/菜单键/游戏内工具条「收藏」按钮 + 「我的收藏」页签） | 大厅 | `FavoriteEntity` / `FavoriteDao` / `GameRepository.toggleFavorite` |
-| 游戏运行（libretro 原生核心：FC=fceumm 街机=fbneo SFC=snes9x GBA=mgba MD=genesis_plus_gx） | 点卡片 | `NativeGameActivity` / `RetroCore` / `CoreRouter` / `RomProvider` / `libxbwcore.so` + 各核心 `.so` |
+| 游戏运行（libretro 原生核心：FC=fceumm 街机=fbneo SFC=snes9x GBA=mgba MD=genesis_plus_gx PS1=pcsx_rearmed） | 点卡片 | `NativeGameActivity` / `RetroCore` / `CoreRouter` / `RomProvider` / `libxbwcore.so` + 各核心 `.so` |
 | 金手指（FC 专用，站点 /cheat?id= 实时抓取） | 游戏内工具条→金手指 | `CheatParser` / `CheatAdapter` / `RetroCore.setCheats`（仿真线程经 retro_cheat_reset/set 下发） |
 | 原生工具条（暂停/重置/存档/读档/金手指/收藏/退出） | 游戏页按 SELECT/MENU/MODE | `NativeGameActivity.wireToolbar` |
 | 输入映射（物理键→GameButton→retro 位图） | — | `KeySettings` / `MotionKeyBridge` / `NativeGameActivity` |
@@ -98,6 +98,7 @@ fbneo/                      # libretro-fbneo 编译模块 → libfbneo.so（街�
 snes9x/                     # libretro-snes9x 编译模块 → libsnes9x.so（SFC，7z ROM）
 mgba/                       # mGBA 上游 CMake 桥模块 → libmgba.so（GBA）
 genesis_plus_gx/            # Genesis-Plus-GX 编译模块 → libgenesis_plus_gx.so（MD）
+pcsx_rearmed/               # libretro PCSX-ReARMed 编译模块 → libpcsx_rearmed.so（PS1；ROM 源 Romspedia，支持 7z/RAR）
 vendor/                     # libretro-common / 各核心上游源码（独立 git 仓库，勿手改）
 docs/
   YIKM_SITE_STRUCTURE.md   # ★ 站点结构 + 选择器维护 SOP（改版必读）
@@ -148,7 +149,7 @@ tools/
 
 推 `master` 即自动出包（也可 Actions 页手动触发）；PR 只跑单测/lint/assembleDebug，不发布 Release：
 
-1. `.github/workflows/build.yml` 按 `vendor/*` 里锁定的 commit 精确还原 6 个上游仓库；
+1. `.github/workflows/build.yml` 按 `vendor/*` 里锁定的 commit 精确还原 7 个上游仓库（含 `pcsx_rearmed`）；
 2. 先跑 `:app:testDebugUnitTest` + `:app:lintDebug` 质量门禁，再用 JDK 17 + NDK 27.2 + CMake 3.22.1 编 debug/release 两个 APK；
 3. 发布到 GitHub Release，**tag = `v<major>.<minor>.<patch>`**：首个正式版 `v0.0.1`，
    之后每次自动 patch+1（从上一个 Release tag 推导，不需要提交回仓库）；

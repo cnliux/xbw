@@ -6,18 +6,14 @@
    └ RecyclerView 网格（4~6 列，分页加载）          ┘
   焦点管理：进页面焦点落在第一个卡片；分类切换后焦点回第一张卡。
 -->
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/lobby_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/bg_lobby"
     android:clipChildren="false"
-    android:clipToPadding="false">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical">
+    android:clipToPadding="false"
+    android:orientation="vertical">
 
         <!-- ═══ 顶栏 ═══ -->
         <LinearLayout
@@ -233,5 +229,4 @@
                 android:layout_height="wrap_content"
                 android:text="@string/lobby_next_page" />
         </LinearLayout>
-    </LinearLayout>
-</FrameLayout>
+</LinearLayout>

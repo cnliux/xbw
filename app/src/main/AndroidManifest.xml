@@ -8,15 +8,18 @@
     <!-- 自动升级：下载 APK 后拉起系统安装器（用户需在系统里授权"安装未知应用"） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- U盘本地游戏：扫描挂载卷里的 ROM 文件。Android 6~9 需要运行时读写权限
-         （WRITE 在老系统上同时覆盖读）；10+ 走 StorageVolume，读不到时分类自带排查提示。
-         requestLegacyExternalStorage：Android 10 分区存储下保留旧式路径访问，
-         否则 File("/storage/USBxxxx") 直读被拒（targetSdk 36）。 -->
+         （WRITE 在老系统上同时覆盖读）；Android 10 用 requestLegacyExternalStorage
+         保留旧式路径访问；Android 11+ 需要“所有文件访问权限”才能直读 /storage 下的
+         U盘挂载卷（设置页会引导用户授权）。 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <!-- Android 11+ 包可见性：自更新要能查到系统安装器与浏览器 -->
     <queries>
@@ -54,12 +57,10 @@
         android:fullBackupContent="@xml/backup_rules"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
-        android:largeHeap="true"
         android:theme="@style/Theme.XbwTv"
         tools:targetApi="36">
 
@@ -70,6 +71,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -86,6 +88,7 @@
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode|density|screenLayout|smallestScreenSize"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Game" />
 
         <!-- 视频类游戏页：插件源里只有 <video> 的条目 -->
@@ -93,6 +96,7 @@
             android:name=".ui.game.VideoGameActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Game" />
 
         <!-- 搜索页 -->
@@ -100,6 +104,7 @@
             android:name=".ui.search.SearchActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby"
             android:windowSoftInputMode="stateVisible|adjustResize" />
 
@@ -108,6 +113,7 @@
             android:name=".ui.settings.SettingsActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby" />
 
         <!-- 按键映射编辑器 -->
@@ -115,6 +121,7 @@
             android:name=".ui.settings.KeyMappingActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby" />
 
         <!-- 调试页：展示站点结构诊断结果（选择器失配时第一时间看这里） -->
@@ -122,17 +129,20 @@
             android:name=".ui.plugin.PluginsActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby" />
         <activity
             android:name=".ui.plugin.PluginEditActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby"
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".ui.diagnose.DiagnoseActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:theme="@style/Theme.XbwTv.Lobby" />
     <!-- 自更新：把 cacheDir/updates 下的 APK 以 content:// 交给系统安装器 -->
         <provider

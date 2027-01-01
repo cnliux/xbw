@@ -65,7 +65,9 @@ data class PluginSource(
     val dirBootstrap: Boolean = false,
     val dirMatch: String = "",
     val filterByPlatform: Boolean = false,
-    val phpDir: Boolean = false
+    val phpDir: Boolean = false,
+    /** 特殊站点类型：空=通用 gamelist/目录源；[KIND_CGZ]=classicgamezone 列表页 */
+    val kind: String = ""
 ) {
     /** 归属的可玩平台分类；填了没核心的平台（java/nds…）就退化成纯元数据 */
     val category: GameCategory get() = GameCategory.fromKey(platform)
@@ -167,6 +169,7 @@ data class PluginSource(
         put("dirMatch", dirMatch)
         put("filterByPlatform", filterByPlatform)
         put("phpDir", phpDir)
+        put("kind", kind)
     }
 
     companion object {
@@ -175,6 +178,14 @@ data class PluginSource(
          *  会认 [githubRawUrl] 并按 CdnPicker 启动实测的镜像顺位**竞速**，谁快用谁。 */
         const val BUILTIN_FC_URL =
             "https://wget.la/https://raw.githubusercontent.com/cnliux/xbw/master/nes/gamelist.xml"
+
+        /** classicgamezone 列表页源（PS 系列）：列表页 JSON-LD 出条目，游戏页懒解析 ROM 直链 */
+        const val KIND_CGZ = "cgz"
+        const val CGZ_PS_URL = "https://classicgamezone.com/zh-cn/ps-games"
+
+        /** Romspedia PS1 列表源：列表页出条目，下载页懒解析 ROM 直链（7z/rar） */
+        const val KIND_ROMSPEDIA = "romspedia"
+        const val ROMSPEDIA_PS_URL = "https://www.romspedia.com/roms/playstation-1"
 
         /** 随包内置的默认源（大厅里的固定芯片）。内置源不再持久化进用户配置，
          *  改由 [PluginRepository] 用隐藏集合记录用户"删除"、编辑时另存为用户副本。
@@ -217,6 +228,14 @@ data class PluginSource(
                     listUrl = "https://186317.22web.org/game/?path=nes",
                     builtin = true,
                     phpDir = true
+                ),
+                PluginSource(
+                    id = deriveId(ROMSPEDIA_PS_URL),
+                    title = "",
+                    platform = GameCategory.PS.key,
+                    listUrl = ROMSPEDIA_PS_URL,
+                    builtin = true,
+                    kind = KIND_ROMSPEDIA
                 )
             )
             // 按分类顺序编号：街机1、街机2…；FC1、FC2…
@@ -247,7 +266,8 @@ data class PluginSource(
                 dirBootstrap = o.optBoolean("dirBootstrap"),
                 dirMatch = o.optString("dirMatch"),
                 filterByPlatform = o.optBoolean("filterByPlatform"),
-                phpDir = o.optBoolean("phpDir")
+                phpDir = o.optBoolean("phpDir"),
+                kind = o.optString("kind")
             )
         }
 

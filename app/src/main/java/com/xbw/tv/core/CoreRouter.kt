@@ -78,6 +78,7 @@ object CoreRouter {
         "snes9x" -> GameCategory.SFC.key
         "mgba" -> GameCategory.GBA.key
         "genesis_plus_gx" -> GameCategory.MD.key
+        "pcsx_rearmed" -> GameCategory.PS.key
         else -> null
     }
 
@@ -92,12 +93,13 @@ object CoreRouter {
         GameCategory.SFC.key -> "snes9x"
         GameCategory.GBA.key -> "mgba"
         GameCategory.MD.key -> "genesis_plus_gx"
+        GameCategory.PS.key -> "pcsx_rearmed"
         else -> null
     }
 
     /** 有原生核心的平台（拼音索引只建这些，搜索结果也只放行这些） */
     val playableCategoryKeys: List<String> =
-        listOf("fceumm", "fbneo", "snes9x", "mgba", "genesis_plus_gx")
+        listOf("fceumm", "fbneo", "snes9x", "mgba", "genesis_plus_gx", "pcsx_rearmed")
             .mapNotNull { categoryKeyOf(it) }
 
     fun isPlayableCategory(categoryKey: String): Boolean =

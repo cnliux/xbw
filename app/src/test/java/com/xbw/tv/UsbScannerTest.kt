@@ -87,6 +87,29 @@ class UsbScannerTest {
     }
 
     @Test
+    fun `没有 gamelist 时自动匹配 images 与 media images 封面`() {
+        val root = Files.createTempDirectory("xbw-usb-test").toFile()
+        try {
+            val nes = File(root, "nes").apply { mkdirs() }
+            val images = File(nes, "images").apply { mkdirs() }
+            val mediaImages = File(nes, "media/images").apply { mkdirs() }
+            File(nes, "contra.nes").writeBytes(ByteArray(32) { 1 })
+            File(nes, "mario.nes").writeBytes(ByteArray(32) { 2 })
+            File(nes, "no_cover.nes").writeBytes(ByteArray(32) { 3 })
+            File(images, "contra.png").writeBytes(ByteArray(16) { 4 })
+            File(mediaImages, "mario.jpg").writeBytes(ByteArray(16) { 5 })
+
+            val items = UsbScanner.scanRoot(root)
+            assertEquals(3, items.size)
+            assertTrue(items.first { it.name == "contra" }.coverUrl!!.endsWith("images/contra.png"))
+            assertTrue(items.first { it.name == "mario" }.coverUrl!!.endsWith("media/images/mario.jpg"))
+            assertNull(items.first { it.name == "no_cover" }.coverUrl)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `根目录 gamelist 可以引用子目录 ROM，坏清单不崩溃`() {
         val root = Files.createTempDirectory("xbw-usb-test").toFile()
         try {

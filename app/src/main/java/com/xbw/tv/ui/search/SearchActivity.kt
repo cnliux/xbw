@@ -1,11 +1,21 @@
 package com.xbw.tv.ui.search
 
-import android.os.Bundle
-import android.view.KeyEvent
-import android.view.inputmethod.EditorInfo
+import android.content.Context
 import android.content.Intent
+import android.os.Bundle
+import android.text.method.TextKeyListener
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import com.xbw.tv.R
@@ -13,6 +23,7 @@ import com.xbw.tv.XbwApplication
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.net.YikmParser
 import com.xbw.tv.data.repo.GameRepository
+import com.xbw.tv.data.search.SearchHistory
 import com.xbw.tv.databinding.ActivitySearchBinding
 import com.xbw.tv.ui.common.Nav
 import com.xbw.tv.ui.lobby.GameCardAdapter
@@ -36,6 +47,8 @@ class SearchActivity : AppCompatActivity() {
 
     /** 当前搜索任务：新关键词会取消旧任务，避免慢结果覆盖新结果 */
     private var searchJob: kotlinx.coroutines.Job? = null
+    /** 是否临时切到系统输入法（中文输入入口）；默认走内置键盘 */
+    private var systemImeActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,8 +63,13 @@ class SearchActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (systemImeActive) {
+                    disableSystemIme()
+                    binding.etKeyword.requestFocus()
+                    return
+                }
                 // 焦点在内置键盘上：B 先回输入框，再退页面
-                if (binding.keyboardPanel.visibility == android.view.View.VISIBLE) {
+                if (binding.keyboardPanel.isVisible) {
                     var v: android.view.View? = currentFocus
                     var inPanel = false
                     while (v != null) {
@@ -69,38 +87,53 @@ class SearchActivity : AppCompatActivity() {
 
         adapter = GameCardAdapter(onClick = { item -> Nav.openGame(this, item) })
         binding.rvResults.layoutManager = GridLayoutManager(this, spanCount())
+        binding.rvResults.setHasFixedSize(true)
         // 同大厅：item 动画与焦点动效冲突会崩，TV 网格直接关掉
         binding.rvResults.itemAnimator = null
         binding.rvResults.adapter = adapter
 
         binding.etKeyword.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_GO
+            ) {
                 doSearch(); true
             } else false
         }
         binding.btnDoSearch.setOnClickListener { doSearch() }
 
         buildKeyboard()
-        // 点搜索框/按确认 → 内置键盘获焦（TV 上系统 IME 仅作中文输入的备选入口）。
-        // 键盘监听只挂一处：setOnKeyListener 是替换语义，挂两处前一处会被覆盖。
-        binding.etKeyword.setOnClickListener { focusKeyboard() }
+        // 点搜索框/按确认 → 内置键盘获焦；系统输入法作为中文输入的显式入口
+        // （内置键盘上的「中文输入」按钮）。键盘监听只挂一处：setOnKeyListener
+        // 是替换语义，挂两处前一处会被覆盖。
+        binding.etKeyword.setOnClickListener {
+            if (systemImeActive) showSystemIme() else focusKeyboard()
+        }
         binding.etKeyword.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BUTTON_B && event.action == KeyEvent.ACTION_UP) {
-                finish(); return@setOnKeyListener true
+                if (systemImeActive) {
+                    disableSystemIme()
+                    binding.etKeyword.requestFocus()
+                } else {
+                    finish()
+                }
+                return@setOnKeyListener true
             }
-            if (event.action == KeyEvent.ACTION_UP &&
+            if (!systemImeActive && event.action == KeyEvent.ACTION_UP &&
                 (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
             ) {
                 focusKeyboard(); true
             } else false
         }
 
-        // 系统输入法彻底屏蔽：showSoftInputOnFocus 挡不住搜狗 TV 主动抢显，
-        // keyListener=null 直接不给 IME 建输入连接（内置键盘用 setText 写入不受影响）
+        // 默认屏蔽系统输入法：showSoftInputOnFocus 挡不住搜狗 TV 主动抢显，
+        // keyListener=null 直接不给 IME 建输入连接（内置键盘用 setText 写入不受影响）。
+        // 用户点「中文输入」时才临时恢复 IME 连接，见 enableSystemIme()。
         binding.etKeyword.keyListener = null
         binding.etKeyword.isCursorVisible = true
         binding.etKeyword.showSoftInputOnFocus = false
         binding.etKeyword.requestFocus()
+        renderHistory()
 
         // 自动化/调试入口：am start --es extra_keyword xxx 直接出结果，绕开输入法
         applySeedKeyword()
@@ -173,7 +206,10 @@ class SearchActivity : AppCompatActivity() {
             }
             addRow(keys)
         }
-        addRow(listOf("搜索" to { doSearch() }))
+        addRow(listOf(
+            "搜索" to { doSearch() },
+            getString(R.string.search_system_ime) to { enableSystemIme() }
+        ))
     }
 
     private fun appendKey(ch: Char) {
@@ -188,8 +224,85 @@ class SearchActivity : AppCompatActivity() {
     }
 
     private fun focusKeyboard() {
-        binding.keyboardPanel.visibility = android.view.View.VISIBLE
+        binding.keyboardPanel.visibility = View.VISIBLE
+        renderHistory()
         firstKey?.requestFocus()
+    }
+
+    /** 临时切到系统输入法（中文输入入口）：恢复 IME 连接并弹出系统键盘 */
+    private fun enableSystemIme() {
+        systemImeActive = true
+        window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        binding.etKeyword.keyListener = TextKeyListener.getInstance()
+        binding.etKeyword.showSoftInputOnFocus = true
+        binding.etKeyword.requestFocus()
+        binding.etKeyword.setSelection(binding.etKeyword.text.length)
+        binding.keyboardPanel.visibility = View.GONE
+        binding.historyPanel.visibility = View.GONE
+        showSystemIme()
+        Toast.makeText(this, R.string.search_system_ime_hint, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showSystemIme() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        binding.etKeyword.post { imm.showSoftInput(binding.etKeyword, 0) }
+    }
+
+    /** 退出系统输入法，恢复内置键盘模式（窗口重新屏蔽 IME） */
+    private fun disableSystemIme() {
+        if (!systemImeActive) return
+        systemImeActive = false
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(binding.etKeyword.windowToken, 0)
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        )
+        binding.etKeyword.keyListener = null
+        binding.etKeyword.showSoftInputOnFocus = false
+    }
+
+    /** 最近搜索：点一下直接重搜；没有历史时整块隐藏 */
+    private fun renderHistory() {
+        val history = SearchHistory.list(this)
+        binding.historyRow.removeAllViews()
+        if (history.isEmpty()) {
+            binding.historyPanel.visibility = View.GONE
+            return
+        }
+        binding.historyPanel.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        val textColor = ContextCompat.getColor(this, R.color.xbw_text_primary)
+        fun addChip(label: String, onClick: () -> Unit) {
+            val b = Button(this).apply {
+                text = label
+                isAllCaps = false
+                setTextColor(textColor)
+                textSize = 14f
+                stateListAnimator = null
+                setBackgroundResource(R.drawable.bg_setting_item)
+                minWidth = 0; minimumWidth = 0
+                minHeight = 0; minimumHeight = 0
+                setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()
+                ).apply {
+                    setMargins((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                }
+                setOnClickListener { onClick() }
+            }
+            binding.historyRow.addView(b)
+        }
+        for (kw in history) {
+            addChip(kw) {
+                binding.etKeyword.setText(kw)
+                doSearch()
+            }
+        }
+        addChip(getString(R.string.search_history_clear)) {
+            SearchHistory.clear(this)
+            renderHistory()
+        }
     }
 
     private fun spanCount(): Int {
@@ -201,9 +314,12 @@ class SearchActivity : AppCompatActivity() {
     private fun doSearch() {
         val kw = binding.etKeyword.text.toString().trim()
         if (kw.isEmpty()) return
+        if (systemImeActive) disableSystemIme()
+        SearchHistory.add(this, kw)
+        binding.historyPanel.visibility = View.GONE
         searchJob?.cancel()   // 旧搜索（含它的预热子协程）立即停，防止慢结果覆盖新关键词
-        binding.progress.visibility = android.view.View.VISIBLE
-        binding.emptyText.visibility = android.view.View.GONE
+        binding.progress.visibility = View.VISIBLE
+        binding.emptyText.visibility = View.GONE
         binding.statusLine.text = getString(R.string.search_loading)
 
         searchJob = lifecycleScope.launch {
@@ -248,7 +364,8 @@ class SearchActivity : AppCompatActivity() {
             binding.statusLine.text = ""
         } else {
             // 出结果就让位给结果网格，点搜索框可再调出键盘
-            binding.keyboardPanel.visibility = android.view.View.GONE
+            binding.keyboardPanel.visibility = View.GONE
+            binding.historyPanel.visibility = View.GONE
             binding.statusLine.text = getString(R.string.search_result_fmt, r.items.size, kw)
             // 结果出来后焦点进列表第一项
             binding.rvResults.post {

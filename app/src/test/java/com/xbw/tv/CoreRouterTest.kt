@@ -72,12 +72,13 @@ class CoreRouterTest {
     }
 
     @Test
-    fun `可玩平台集合只含五种原生核心平台`() {
+    fun `可玩平台集合含六种原生核心平台`() {
         assertEquals(
-            listOf("fc", "arcade", "sfc", "gba", "md"),
+            listOf("fc", "arcade", "sfc", "gba", "md", "ps"),
             CoreRouter.playableCategoryKeys
         )
         assertTrue(CoreRouter.isPlayableCategory(GameCategory.FC.key))
+        assertTrue(CoreRouter.isPlayableCategory(GameCategory.PS.key))
         assertTrue(!CoreRouter.isPlayableCategory(GameCategory.NDS.key))
         assertTrue(!CoreRouter.isPlayableCategory(""))
     }

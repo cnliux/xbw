@@ -1,6 +1,7 @@
 package com.xbw.tv.data.repo
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
 import android.util.LruCache
 import com.xbw.tv.core.CoreRouter
@@ -25,7 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -86,18 +89,31 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
     private val cheatMem = LruCache<String, List<CheatParser.Cheat>>(24)
     private val locks = mutableMapOf<String, Mutex>()
 
-    /** 官方缓存条目的拼音首字母映射快照（内存态，不进 Room） */
+    /** 官方缓存条目的拼音首字母/全拼映射快照（内存态，不进 Room） */
     private data class OfficialInitial(
         val item: GameItem,
         val initials: String,
+        val full: String,
         val categoryKey: String
     )
+
+    /** 插件条目的全拼缓存（按条目 id；插件清单可能有几千条，避免每次搜索重算） */
+    private val pluginFullPinyin = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 插件源总页数（按源 id；内存命中时也要能还原分页，不能退化成 page+1） */
+    private val pluginMaxPages = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     @Volatile
     private var officialSnapKey: Long = -1L
 
     @Volatile
     private var officialSnap: List<OfficialInitial> = emptyList()
+
+    /** 插件页封面后台预取完成后通知 UI 局部刷新 */
+    private val _pluginCoverUpdates = MutableSharedFlow<PluginCoverUpdate>(extraBufferCapacity = 8)
+    val pluginCoverUpdates: SharedFlow<PluginCoverUpdate> = _pluginCoverUpdates
+
+    data class PluginCoverUpdate(val sourceId: String, val page: Int, val items: List<GameItem>)
 
     data class LoadResult(
         val items: List<GameItem>,
@@ -174,7 +190,7 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
             val url = category.listPath?.let { expand(it, page) } ?: SiteConfig.listUrl(page)
             Log.d(TAG, "fetch $url")
             val html = HttpFetcher.fetchHtml(url)
-            val parsed = YikmParser.parseList(html, page)
+            val parsed = withContext(Dispatchers.Default) { YikmParser.parseList(html, page) }
             if (parsed.isEmpty) {
                 throw EmptySiteException("第 $page 页解析到 0 条数据")
             }
@@ -192,17 +208,38 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
      *
      * 每个源在大厅是**独立分类芯片**，互不聚合；条目的运行核心就是用户在该源
      * 编辑页选的 [PluginSource.platform]，进游戏只认它。
-     * 切完页后顺手把这一页的封面预取到本地（GBK 网盘封面要带 cookie 下，
-     * Glide 没法带自定义头），失败静默回落占位图。
+     * 先挂已落盘的封面让列表秒出；缺的封面后台预取，完成后通过
+     * [pluginCoverUpdates] 局部刷新（GBK 网盘封面要带 cookie 下，Glide 没法带自定义头）。
      */
-    suspend fun fetchPlugin(src: PluginSource, page: Int, force: Boolean = true): LoadResult {
+    suspend fun fetchPlugin(src: PluginSource, page: Int, force: Boolean = false): LoadResult {
         val ctx = app ?: throw IllegalStateException("第三方源需要 Application 上下文")
         val key = memKey("plugin:" + src.id, page)
-        if (!force) memory.get(key)?.let { return LoadResult(it, true, page, page + 1) }
+        if (!force) memory.get(key)?.let {
+            val maxPage = pluginMaxPages[src.id] ?: ((it.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(page)
+            return LoadResult(it, true, page, maxPage)
+        }
         return lockFor(key).withLock {
-            if (!force) memory.get(key)?.let { return@withLock LoadResult(it, true, page, page + 1) }
+            if (!force) memory.get(key)?.let {
+                val maxPage = pluginMaxPages[src.id] ?: ((it.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(page)
+                return@withLock LoadResult(it, true, page, maxPage)
+            }
+            if (src.kind == PluginSource.KIND_CGZ) {
+                val cgz = try {
+                    PluginRepository.loadCgzPage(ctx, src, page, force)
+                } catch (e: IllegalStateException) {
+                    throw EmptySiteException(e.message ?: "该分类暂时没有可玩游戏")
+                }
+                pluginMaxPages[src.id] = cgz.totalPages
+                val withCached = PluginRepository.cachedCovers(ctx, cgz.items)
+                memory.put(key, withCached)
+                PluginRepository.prefetchCoversAsync(ctx, withCached) { updated ->
+                    memory.put(key, updated)
+                    _pluginCoverUpdates.tryEmit(PluginCoverUpdate(src.id, page, updated))
+                }
+                return@withLock LoadResult(withCached, false, page, cgz.totalPages, emptyList(), System.currentTimeMillis())
+            }
             // 源被删/网络挂了：PluginRepository.load 会抛可读异常向上透传。
-            // force=true：大厅每次进入/刷新都要拉最新清单（插件源不再吃 24h 缓存）
+            // force=false 走内存/24h 磁盘缓存；只有用户主动刷新或编辑页探活才强制联网。
             val all = try {
                 PluginRepository.load(ctx, src, force)
             } catch (e: IllegalStateException) {
@@ -210,22 +247,26 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
             }
             if (all.isEmpty()) throw EmptySiteException("该分类暂时没有可玩游戏")
             val maxPage = (all.size + PAGE_SIZE - 1) / PAGE_SIZE
+            pluginMaxPages[src.id] = maxPage
             if (page > maxPage) throw EmptySiteException("第 $page 页超出范围")
             val items = all.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE)
-            // 封面预取：失败也不影响本页展示（占位图兜底）
-            val withCovers = runSuspendCatching { PluginRepository.prefetchCovers(ctx, items) }
-                .getOrElse { Log.w(TAG, "cover prefetch skipped: ${it.message}"); items }
-            memory.put(key, withCovers)
-            LoadResult(withCovers, false, page, maxPage, emptyList(), System.currentTimeMillis())
+            // 先挂已缓存封面，列表立即返回；缺的封面后台补，完成后局部刷新
+            val withCached = PluginRepository.cachedCovers(ctx, items)
+            memory.put(key, withCached)
+            PluginRepository.prefetchCoversAsync(ctx, withCached) { updated ->
+                memory.put(key, updated)
+                _pluginCoverUpdates.tryEmit(PluginCoverUpdate(src.id, page, updated))
+            }
+            LoadResult(withCached, false, page, maxPage, emptyList(), System.currentTimeMillis())
         }
     }
 
     /** 插件源的内存缓存同步读（fragment 重建瞬间防闪屏） */
     fun peekPluginCache(srcId: String, page: Int): LoadResult? {
         val key = memKey("plugin:$srcId", page)
-        val mem = memory.get(key)
-        if (mem != null) return LoadResult(mem, true, page, page + 1)
-        return null
+        val mem = memory.get(key) ?: return null
+        val maxPage = pluginMaxPages[srcId] ?: ((mem.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(page)
+        return LoadResult(mem, true, page, maxPage)
     }
 
     /**
@@ -245,7 +286,17 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
                 emptyList()
             }
             if (all.isEmpty()) {
-                throw EmptySiteException("未发现 U盘中的游戏文件（支持 nes/gba/sfc/md/zip 等；请插好 U盘并在系统的存储权限里授权）")
+                // U盘拔出/没插/没授权都是“合法的空列表”，不能抛 EmptySiteException：
+                // 否则 LobbyViewModel 会把旧缓存继续展示，热插拔移除后列表不消失。
+                memory.snapshot().keys.filter { it.startsWith("${category.key}#") }
+                    .forEach { memory.remove(it) }
+                return@withLock LoadResult(
+                    emptyList(), false, 1, 1,
+                    warnings = listOf(
+                        "未发现 U盘中的游戏文件（支持 nes/gba/sfc/md/zip 等；" +
+                            "请插好 U盘，并在系统设置里授予本应用存储/所有文件访问权限）"
+                    )
+                )
             }
             val maxPage = (all.size + PAGE_SIZE - 1) / PAGE_SIZE
             if (page > maxPage) throw EmptySiteException("第 $page 页超出范围")
@@ -258,7 +309,7 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
     /** 抓取首页"热门区块"；首页结构特殊，单独解析 */
     suspend fun fetchHomeSections(): List<YikmParser.HomeSection> = lockFor("home").withLock {
         val html = HttpFetcher.fetchHtml(SiteConfig.HOME_URL)
-        val sections = YikmParser.parseHomeSections(html)
+        val sections = withContext(Dispatchers.Default) { YikmParser.parseHomeSections(html) }
         if (sections.isEmpty()) throw EmptySiteException("首页未解析到任何区块")
         // 同时把"所有游戏"区块写进 ALL 分类缓存，大厅首屏可直接复用
         sections.firstOrNull { it.title.contains("所有") || it.title.contains("全部") }?.let { sec ->
@@ -278,7 +329,7 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
         // 所有搜索共用一个锁：按关键词建锁会让 locks 随搜索词无限增长
         return lockFor("search").withLock {
             val html = HttpFetcher.fetchHtml(SiteConfig.searchUrl(kw))
-            val parsed = YikmParser.parseList(html, 1)
+            val parsed = withContext(Dispatchers.Default) { YikmParser.parseList(html, 1) }
             val items = parsed.items.map { it.copy(source = GameItem.SOURCE_SEARCH) }
             LoadResult(items, false, 1, 1, parsed.warnings, System.currentTimeMillis())
         }
@@ -338,7 +389,12 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
             if (key == officialSnapKey) return@withContext officialSnap
             val built = db.gameDao().all().map { e ->
                 val item = e.toItem()
-                OfficialInitial(item, Pinyin.initials(ctx, item.name), e.categoryKey)
+                OfficialInitial(
+                    item,
+                    Pinyin.initials(ctx, item.name),
+                    Pinyin.full(ctx, item.name),
+                    e.categoryKey
+                )
             }
             officialSnap = built
             officialSnapKey = key
@@ -347,13 +403,13 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
     }
 
     /**
-     * 拼音首字母命中官方缓存：返回命中的条目 + 各自来源分类（分类用于免联网判定可玩性）。
+     * 拼音首字母/全拼命中官方缓存：返回命中的条目 + 各自来源分类（分类用于免联网判定可玩性）。
      * 仅对纯 ASCII 关键词调用（中文走官方站原样检索）。
      */
     private suspend fun officialInitialsMatches(kw: String): Pair<List<GameItem>, Map<String, String>> {
         val q = kw.lowercase()
         if (q.isEmpty()) return emptyList<GameItem>() to emptyMap()
-        val hits = officialInitialsSnapshot().filter { it.initials.contains(q) }
+        val hits = officialInitialsSnapshot().filter { it.initials.contains(q) || it.full.contains(q) }
         if (hits.isEmpty()) return emptyList<GameItem>() to emptyMap()
         return hits.map { it.item } to hits.associate { it.item.id to it.categoryKey }
     }
@@ -446,20 +502,31 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
     }
 
     /**
-     * 第三方源里的匹配项：标题包含关键词，或标签命中（题材 / 拼音首字母 `拼音:xxx`）。
+     * 第三方源里的匹配项：标题包含关键词，或标签命中（题材 / 拼音首字母 `拼音:xxx`），
+     * 纯 ASCII 关键词还会匹配标题的全拼（如 “hundouluo” 命中“魂斗罗”）。
      * 只扫**已加载/已缓存**的源（[PluginRepository.searchCorpus] 不联网）；未缓存的源
      * 由 [warmPluginSources] 在后台补拉，搜索不被网络拖住，补到后下次即可命中。
      */
     private suspend fun pluginMatches(kw: String): List<GameItem> {
         val ctx = app ?: return emptyList()
         val q = kw.lowercase()
-        return runSuspendCatching { PluginRepository.searchCorpus(ctx) }
+        val ascii = q.all { it.code < 128 }
+        val corpus = runSuspendCatching { PluginRepository.searchCorpus(ctx) }
             .getOrElse { emptyList() }
-            .filter { item ->
+        return withContext(Dispatchers.Default) {
+            corpus.filter { item ->
                 item.name.lowercase().contains(q) ||
-                        item.tags.any { it.lowercase().contains(q) }
-            }
-            .take(80)
+                        item.tags.any { it.lowercase().contains(q) } ||
+                        (ascii && pluginFullPinyin(item, ctx).contains(q))
+            }.take(80)
+        }
+    }
+
+    private fun pluginFullPinyin(item: GameItem, ctx: Context): String {
+        pluginFullPinyin[item.id]?.let { return it }
+        val full = Pinyin.full(ctx, item.name)
+        pluginFullPinyin[item.id] = full
+        return full
     }
 
     /** 后台补拉未缓存的第三方源（联网）；返回是否加载了新源，供调用方决定重搜 */
@@ -586,7 +653,15 @@ class GameRepository(private val db: AppDatabase, private val app: Application? 
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         db.gameDao().clearAll()
+        db.gamePlatformDao().clearAll()
         memory.evictAll()
+        cheatMem.evictAll()
+        pluginFullPinyin.clear()
+        pluginMaxPages.clear()
+        officialSnapKey = -1L
+        officialSnap = emptyList()
+        app?.let { PluginRepository.clearCache(it) }
+        HttpFetcher.clearCache()
         // 注意：不清 recent_plays，那是用户行为数据；也不清按键映射
     }
 

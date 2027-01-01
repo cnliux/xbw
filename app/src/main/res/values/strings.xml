@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">小霸王 TV</string>
     <string name="app_slogan">手柄 · 电视 · 童年</string>
 
@@ -17,7 +17,7 @@
     <string name="cache_hint">缓存于 %1$s · 正在后台刷新</string>
     <string name="lobby_prev_page">◀ 上一页</string>
     <string name="lobby_next_page">下一页 ▶</string>
-    <string name="lobby_page_fmt">第 %1$d / %2$d 页</string>
+    <string name="lobby_page_fmt_arrow">第 %1$d / %2$d 页 ▾</string>
     <string name="lobby_page_picker_title">跳转到第几页</string>
 
     <!-- 收藏 -->
@@ -31,7 +31,23 @@
     <string name="settings_menu_key">菜单呼出键</string>
     <string name="settings_clear_cache">清除游戏列表缓存</string>
     <string name="settings_clear_recent">清除最近玩过</string>
+    <string name="settings_clear_rom_cache">清除 ROM 缓存（保留存档）</string>
+    <string name="settings_aspect">画面比例</string>
+    <string name="settings_auto_save">退出时自动存档</string>
+    <string name="settings_auto_load">进入游戏自动读档</string>
     <string name="settings_reset_map">恢复默认按键映射（全部玩家）</string>
+    <string name="aspect_auto">自动（按核心）</string>
+    <string name="aspect_4_3">4:3</string>
+    <string name="aspect_16_9">16:9</string>
+    <string name="aspect_pixel">像素完美（整数缩放）</string>
+    <string name="aspect_picker_title">选择画面比例</string>
+    <string name="toast_rom_cache_cleared">ROM 缓存已清除（存档保留）</string>
+    <string name="toast_rom_cache_clear_confirm">清除已下载的 ROM 缓存？即时存档与 SRAM 存档会保留。</string>
+    <string name="usb_all_files_hint">请授予“所有文件访问权限”，返回后自动扫描 U盘</string>
+    <string name="usb_all_files_denied">未授予所有文件访问权限，无法读取 U盘</string>
+    <string name="usb_all_files_unavailable">无法打开所有文件访问权限设置页</string>
+    <string name="usb_mounted">U盘已插入，正在重新扫描</string>
+    <string name="usb_removed">U盘已移除，正在刷新列表</string>
     <string name="settings_diagnose">站点结构诊断</string>
     <string name="settings_about">关于</string>
     <string name="settings_about_body">版本 %1$s\n\n本应用不内置任何游戏数据，所有游戏列表与游戏本体均来自 yikm.net，仅作技术演示；请在授权范围内使用并尊重原站。\n\n特别感谢：\n· yikm.net（小霸王，其乐无穷）—— 游戏列表、ROM 与金手指数据来源，本应用因它而完整\n· libretro / FCEUmm / FBNeo —— 模拟器核心</string>
@@ -49,6 +65,7 @@
     <string name="update_notes_empty">（本次构建没有说明）</string>
     <string name="update_downloading">正在下载升级包…</string>
     <string name="update_downloading_from_fmt">正在从 %1$s 下载升级包…</string>
+    <string name="update_downloading_progress_fmt">正在从 %1$s 下载升级包… %2$d%%</string>
     <string name="update_download_failed">升级包下载失败，请检查网络后重试</string>
     <string name="update_need_permission">请先允许本应用安装未知应用</string>
     <string name="update_no_installer">未找到系统安装器，无法安装升级包</string>
@@ -60,6 +77,9 @@
     <string name="diagnose_title">站点结构诊断</string>
     <string name="gamepad_none">未检测到外接手柄（遥控器/键盘也能操作）</string>
     <string name="gamepad_connected_fmt">已连接 %1$d 个手柄：%2$s</string>
+    <string name="settings_cache_count_fmt">%1$d 条</string>
+    <string name="settings_recent_count_fmt">%1$d 款</string>
+    <string name="settings_hotkey_capture_hint">请按下菜单键（USB 手柄/键盘两种模式均可，BACK 取消）</string>
 
     <!-- 设置：按键映射 -->
     <string name="mapping_hint">顶部选 1P~4P，每行左右改网页键；按 A/确认 后 0.3 秒内再按要绑定的物理键（支持 USB 手柄模式和键盘模式，十字轴也能绑）。未单独设置的玩家继承全局映射。</string>
@@ -83,6 +103,10 @@
     <string name="search_empty">输入游戏名后按「搜索」，结果来自 yikm.net 实时检索</string>
     <string name="search_result_fmt">找到 %1$d 个结果（%2$s）</string>
     <string name="search_loading">正在搜索…</string>
+    <string name="search_history_title">最近搜索</string>
+    <string name="search_history_clear">清空</string>
+    <string name="search_system_ime">中文输入</string>
+    <string name="search_system_ime_hint">已切换到系统输入法，可用遥控器/手柄输入中文</string>
 
     <!-- 诊断 -->
     <string name="diagnose_hint">诊断会真实抓取首页/列表/搜索/游戏页，并显示状态码与卡片命中数。如果命中数为 0，请按 docs 更新 SiteConfig 选择器。</string>
@@ -143,6 +167,8 @@
     <string name="game_state_saved">已读档</string>
     <string name="game_state_missing">没有即时存档</string>
     <string name="game_state_load_failed">读档失败</string>
+    <string name="game_state_auto_loaded">已自动读取上次存档</string>
+    <string name="game_exit_saving">正在保存并退出…</string>
     <string name="game_fav_added">已加入收藏</string>
     <string name="game_fav_removed">已取消收藏</string>
     <string name="game_exit_title">退出游戏</string>
@@ -172,11 +198,11 @@
     <string name="cheat_manual_title">手动添加金手指</string>
     <string name="cheat_code_placeholder">点下方按键输入代码</string>
     <string name="cheat_keyboard_letters">切换 A-Z</string>
-    <string name="cheat_keyboard_hex">切换 0-9</string>
+    <string name="cheat_keyboard_hex" tools:ignore="TypographyDashes">切换 0-9</string>
     <!-- 各平台实际能被核心识别的码型（见 CheatCodec 的 vendor 源码核对结论） -->
     <string name="cheat_format_fc">Game Genie（6/8 位）或 AAAA:VV（如 00B3:9A）</string>
-    <string name="cheat_format_sfc">PAR（AAAAAA:VV）或 Game Genie（AAAA-AAAA）</string>
-    <string name="cheat_format_md">Game Genie（AAAA-AAAA）或 PAR（AAAAAA:VVVV）</string>
+    <string name="cheat_format_sfc" tools:ignore="TypographyDashes">PAR（AAAAAA:VV）或 Game Genie（AAAA-AAAA）</string>
+    <string name="cheat_format_md" tools:ignore="TypographyDashes">Game Genie（AAAA-AAAA）或 PAR（AAAAAA:VVVV）</string>
     <string name="cheat_format_gba">GameShark / AR v3（8 位 + 8 位十六进制）</string>
     <string name="cheat_manual_invalid_fmt">格式不正确，需要 %1$s</string>
     <string name="cheat_manual_added">已添加并开启</string>

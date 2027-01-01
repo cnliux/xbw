@@ -42,6 +42,27 @@ class UpdateCheckerTest {
         assertEquals(0, UpdateChecker.versionOf("nightly"))
     }
 
+    @Test
+    fun `镜像 latest 页地址与 tag 解析`() {
+        assertEquals(
+            "https://github.com/cnliux/xbw/releases/latest",
+            UpdateChecker.latestPageUrl("")
+        )
+        assertEquals(
+            "https://wget.la/https://github.com/cnliux/xbw/releases/latest",
+            UpdateChecker.latestPageUrl("https://wget.la/")
+        )
+        assertEquals(
+            "v0.0.23",
+            UpdateChecker.tagFromRedirect("https://github.com/cnliux/xbw/releases/tag/v0.0.23")
+        )
+        assertEquals(
+            "v0.0.23",
+            UpdateChecker.tagFromRedirect("https://wget.la/https://github.com/cnliux/xbw/releases/tag/v0.0.23")
+        )
+        assertEquals(null, UpdateChecker.tagFromRedirect("https://github.com/cnliux/xbw/releases"))
+    }
+
     // ---------------- 下载源顺位 ----------------
 
     private fun src(name: String) = UpdateChecker.Source(name, "https://$name.example")

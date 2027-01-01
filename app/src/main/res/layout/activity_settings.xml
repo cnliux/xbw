@@ -72,6 +72,69 @@
                 android:textSize="14sp" />
         </LinearLayout>
 
+        <!-- ②b 画面比例 -->
+        <LinearLayout
+            android:id="@+id/row_aspect"
+            style="@style/SettingItem">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/settings_aspect"
+                android:textColor="@color/xbw_text_primary"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/val_aspect"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/xbw_text_secondary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- ②c 退出自动存档 -->
+        <LinearLayout
+            android:id="@+id/row_auto_save"
+            style="@style/SettingItem">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/settings_auto_save"
+                android:textColor="@color/xbw_text_primary"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/val_auto_save"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/xbw_text_secondary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- ②d 进入自动读档 -->
+        <LinearLayout
+            android:id="@+id/row_auto_load"
+            style="@style/SettingItem">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/settings_auto_load"
+                android:textColor="@color/xbw_text_primary"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/val_auto_load"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/xbw_text_secondary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
         <!-- ③ 按键映射 -->
         <LinearLayout
             android:id="@+id/row_mapping"
@@ -150,6 +213,27 @@
 
             <TextView
                 android:id="@+id/val_recent_count"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/xbw_text_secondary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- ⑧b 清除 ROM 缓存（保留存档） -->
+        <LinearLayout
+            android:id="@+id/row_clear_rom_cache"
+            style="@style/SettingItem">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/settings_clear_rom_cache"
+                android:textColor="@color/xbw_text_primary"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/val_rom_cache"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:textColor="@color/xbw_text_secondary"

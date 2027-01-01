@@ -1285,10 +1285,11 @@ Java_com_xbw_tv_core_RetroCore_nativeLoadAlternativeRom(JNIEnv *env, jclass cls,
 
 JNIEXPORT jintArray JNICALL Java_com_xbw_tv_core_RetroCore_nativeAvInfo(JNIEnv *env, jclass cls) {
     (void)cls;
-    jintArray a = (*env)->NewIntArray(env, 4);
+    jintArray a = (*env)->NewIntArray(env, 5);
     if (!a) return NULL;
-    jint v[4] = {(jint)g_base_w, (jint)g_base_h, (jint)(g_fps * 100), (jint)g_sample_rate};
-    (*env)->SetIntArrayRegion(env, a, 0, 4, v);
+    jint v[5] = {(jint)g_base_w, (jint)g_base_h, (jint)(g_fps * 100), (jint)g_sample_rate,
+                 (jint)(g_aspect * 1000.0f)};
+    (*env)->SetIntArrayRegion(env, a, 0, 5, v);
     return a;
 }
 

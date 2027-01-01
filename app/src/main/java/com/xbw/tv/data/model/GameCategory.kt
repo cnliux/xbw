@@ -29,6 +29,8 @@ enum class GameCategory(
     GBA("gba", "GBA", "/nes?tag=11"),
     SFC("sfc", "SFC", "/nes?e=5&tag="),
     MD("md", "MD", "/nes?tag=13"),
+    /** PlayStation/PS1：官方站没有列表，由 classicgamezone 内置插件源提供 */
+    PS("ps", "PS / PlayStation", null),
     NDS("nds", "NDS", "/nes?e=7&tag="),
     JAVA("java", "Java", "/nes?e=8&tag="),
     DOS("dos", "DOS", "/nes?e=6&tag="),
@@ -49,7 +51,7 @@ enum class GameCategory(
     val fetchable: Boolean get() = listPath != null
 
     /** 有原生核心（可进游戏页） */
-    val playable: Boolean get() = this == FC || this == ARCADE || this == SFC || this == GBA || this == MD
+    val playable: Boolean get() = this == FC || this == ARCADE || this == SFC || this == GBA || this == MD || this == PS
 
     companion object {
         /**
@@ -62,7 +64,7 @@ enum class GameCategory(
         )
 
         /** 有原生核心、可被第三方源选为运行核心的分类（插件编辑页「运行核心」选择器用它） */
-        val playableCategories: List<GameCategory> = listOf(FC, ARCADE, SFC, GBA, MD)
+        val playableCategories: List<GameCategory> = listOf(FC, ARCADE, SFC, GBA, MD, PS)
 
         fun fromKey(key: String?): GameCategory =
             entries.firstOrNull { it.key == key } ?: ALL

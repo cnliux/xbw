@@ -1,23 +1,33 @@
 package com.xbw.tv.core
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.net.SiteConfig
 import com.xbw.tv.data.plugin.AesChallenge
 import com.xbw.tv.util.runSuspendCatching
+import com.github.junrar.Junrar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.NonWritableChannelException
+import java.nio.channels.SeekableByteChannel
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 
 /**
  * ▶ ROM 获取层：yikm 游戏 id → 可直接喂给 libretro 核心的本地 ROM 文件。
@@ -43,7 +53,7 @@ import java.io.FileInputStream
  *    .loadAlternativeRom）。
  *
  * 缓存：<filesDir>/roms/<gameId>/ 下命中即复用 → 二次进入离线秒开；
- * 缓存总量封顶 500MB，超限按"最久未玩"整目录清（连存档），回 400MB 停。
+ * 缓存总量封顶 500MB，超限按"最久未玩"清 ROM/BIOS 副本（保留 quick.state、*.sram、*.sav），回 400MB 停。
  * .romspec 行格式：[0]核心名 [1]主 ROM 绝对路径 [2]gsystem（FC 为空串）
  *                  [3..]备选 ROM 绝对路径；旧行数 <3 视为旧格式，作废重取。
  */
@@ -59,6 +69,7 @@ private fun ghMirrors(): List<String> = com.xbw.tv.data.net.CdnPicker.ranked()
 
 /** FBNeo 官方金手指库（GitHub，master 分支 cheats/<驱动名>.ini，约 3400 款） */
 private const val GH_CHEAT_RAW = "https://raw.githubusercontent.com/finalburnneo/FBNeo-cheats/master/cheats"
+private const val PSX_BIOS_URL = "https://classicgamezone.com/games/bios/psx.7z"
 
 /** play 页正常但没有 gromname 时的提示（NDS/DOS/Java/Flash/H5 等网页版） */
 const val NO_ROM_PLATFORM = "网页版游戏"
@@ -94,8 +105,8 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         File(context.filesDir, "roms/$gameId").apply { mkdirs() }
 
     /* 缓存封顶：roms/ 总量 >500MB 触发清理，清回 400MB 停（留 100MB 余量避免
-     * 每次进游戏都触发删除）。按"最久未玩"（目录 mtime）整目录删——ROM 和
-     * <rom>.sram 存档都在游戏目录里，清掉即一并回收；BIOS 全局缓存极小不计入。 */
+     * 每次进游戏都触发删除）。按"最久未玩"（目录 mtime）只清 ROM/BIOS 副本，
+     * quick.state、*.sram、*.sav 存档保留；BIOS 全局缓存极小不计入。 */
     private const val MAX_CACHE_BYTES = 500L * 1024 * 1024
     private const val EVICT_TARGET_BYTES = 400L * 1024 * 1024
 
@@ -133,7 +144,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         }
     }
 
-    /** 缓存超限清理：删除最久未访问的游戏缓存目录，直到总量回落到目标 */
+    /** 缓存超限清理：按最久未访问清 ROM/BIOS 副本，保留 quick.state、*.sram、*.sav */
     private fun evictIfNeeded(context: Context, keepGameId: String) {
         try {
             val roms = File(context.filesDir, "roms")
@@ -146,16 +157,89 @@ const val NO_ROM_PLATFORM = "网页版游戏"
                 ?: return
             for (d in dirs) {
                 if (total <= EVICT_TARGET_BYTES) break
-                val bytes = d.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
-                if (d.deleteRecursively()) {
+                val bytes = evictGameDir(d)
+                if (bytes > 0) {
                     total -= bytes
-                    Log.i(TAG, "evicted rom cache ${d.name} (~${bytes / 1048576}MB)")
+                    Log.i(TAG, "evicted rom cache ${d.name} (~${bytes / 1048576}MB, saves kept)")
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "rom cache evict failed", e)
         }
     }
+
+    /** 清掉单个游戏目录里的 ROM/BIOS 副本，保留存档；返回释放字节数 */
+    internal fun evictGameDir(dir: File): Long {
+        if (!dir.isDirectory) return 0L
+        var freed = 0L
+        dir.listFiles()?.forEach { f ->
+            if (f.isDirectory) {
+                val bytes = f.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+                if (f.deleteRecursively()) freed += bytes
+            } else if (!isKeptSave(f.name)) {
+                val len = f.length()
+                if (f.delete()) freed += len
+            }
+        }
+        if (dir.listFiles()?.isEmpty() == true) dir.delete()
+        return freed
+    }
+
+    /** 可清理的 ROM 缓存字节数（不含 quick.state / *.sram / *.sav 存档） */
+    suspend fun romCacheBytes(context: Context): Long = withContext(Dispatchers.IO) {
+        cacheBytes(File(context.filesDir, "roms"))
+    }
+
+    /** 清除已下载的 ROM/BIOS 副本，保留即时存档与 SRAM；返回释放字节数 */
+    suspend fun clearRomCache(context: Context): Long = withContext(Dispatchers.IO) {
+        clearRomCacheDir(File(context.filesDir, "roms"))
+    }
+
+    internal fun cacheBytes(root: File): Long {
+        if (!root.isDirectory) return 0L
+        var total = 0L
+        root.listFiles()?.forEach { gameDir ->
+            if (gameDir.isDirectory) {
+                gameDir.listFiles()?.forEach { f ->
+                    if (f.isDirectory) total += f.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+                    else if (!isKeptSave(f.name)) total += f.length()
+                }
+            } else if (!isKeptSave(gameDir.name)) {
+                total += gameDir.length()
+            }
+        }
+        return total
+    }
+
+    internal fun clearRomCacheDir(root: File): Long {
+        if (!root.isDirectory) return 0L
+        var freed = 0L
+        root.listFiles()?.forEach { gameDir ->
+            if (!gameDir.isDirectory) {
+                if (!isKeptSave(gameDir.name)) {
+                    val len = gameDir.length()
+                    if (gameDir.delete()) freed += len
+                }
+                return@forEach
+            }
+            gameDir.listFiles()?.forEach { f ->
+                if (f.isDirectory) {
+                    val bytes = f.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+                    if (f.deleteRecursively()) freed += bytes
+                } else if (!isKeptSave(f.name)) {
+                    val len = f.length()
+                    if (f.delete()) freed += len
+                }
+            }
+            if (gameDir.listFiles()?.isEmpty() == true) gameDir.delete()
+        }
+        return freed
+    }
+
+    private fun isKeptSave(name: String): Boolean =
+        name == "quick.state" ||
+            name.endsWith(".sram", ignoreCase = true) ||
+            name.endsWith(".sav", ignoreCase = true)
 
     /**
      * 下载（或命中缓存）游戏 [gameId] 的 ROM。
@@ -258,7 +342,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         // 3) 压缩壳：FBNeo 整套留用（中文名嵌套包解内层）；其余拆出单个 rom（zip 或 7z）
         val rom = when {
             zip -> normalizeFbneoZip(dir, raw)
-            is7zFile(raw) -> unwrap7z(dir, raw) ?: run {
+            is7zFile(raw) -> unwrap7zFor(core, dir, raw) ?: run {
                 raw.delete()
                 cheatJob?.cancel()
                 return RomResult.Failed("7z 解包失败（ROM 壳损坏或格式不支持）")
@@ -357,7 +441,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         //    直到拿到一个不是 HTML/挑战页的真文件（40x、挑战页都换下一个）
         //    FBNeo 必须按 zip 原名落盘（DRV_NAME 依赖文件名），所以 raw 用
         //    原始 zip 名而不是 rom.raw
-        val raw = File(dir, if (zip && !romFileName.isNullOrBlank()) romFileName else "rom.raw")
+        val raw = File(dir, if (!romFileName.isNullOrBlank()) romFileName else "rom.raw")
         var lastError = "所有候选地址均不可用"
         var ok = false
         var cookieVal = cookie
@@ -414,10 +498,15 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         // 2) 解包：FBNeo 要整套 zip（中文名嵌套盗版包解内层驱动 zip）；其余拆出单个 rom
         val rom = when {
             zip -> normalizeFbneoZip(dir, raw)
-            is7zFile(raw) -> unwrap7z(dir, raw) ?: run {
+            is7zFile(raw) -> unwrap7zFor(core, dir, raw) ?: run {
                 raw.delete()
                 cheatJob?.cancel()
                 return RomResult.Failed("7z 解包失败（ROM 壳损坏或格式不支持）")
+            }
+            isRarFile(raw) -> unwrapRarFor(core, dir, raw) ?: run {
+                raw.delete()
+                cheatJob?.cancel()
+                return RomResult.Failed("RAR 解包失败（ROM 壳损坏或格式不支持）")
             }
             else -> unwrapZip(dir, raw) ?: run {
                 raw.delete()
@@ -440,6 +529,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
             }
             awaitCheatPrefetch(cheatJob)
         }
+        if (core == "pcsx_rearmed") ensurePsxBios(context, sysDir)
         meta.writeText(listOf(core, rom.absolutePath, "").joinToString("\n"))
         Log.i(TAG, "plugin rom ready id=$gameId core=$core size=${rom.length()}")
         return RomResult.Ready(RomSpec(core, rom, sysDir, false))
@@ -468,16 +558,19 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         val dir = cacheDirOf(context, gameId)
         val meta = File(dir, ".romspec")
         val sysDir = File(dir, "system").apply { mkdirs() }
-        val isShell = localFile.name.endsWith(".zip", ignoreCase = true) || is7zFile(localFile)
+        val isShell = localFile.name.endsWith(".zip", ignoreCase = true) ||
+            is7zFile(localFile) || isRarFile(localFile)
         var rom = when {
             core == "fbneo" -> localFile                    // 整套 zip 原样给
             !isShell -> localFile                            // 单文件直接给
             else -> {                                        // 壳文件：缓存目录里解开
                 val copy = File(dir, "usb_copy.${localFile.extension.ifBlank { "rom" }}")
-                runCatching { localFile.copyTo(copy, overwrite = true) }.getOrNull()
+                runCatching { localFile.copyTo(copy, overwrite = true) }
+                    .onFailure { Log.w(TAG, "usb copy failed: ${it.message}") }
                 when {
                     copy.length() <= 16 -> localFile
-                    is7zFile(copy) -> unwrap7z(dir, copy) ?: copy
+                    is7zFile(copy) -> unwrap7zFor(core, dir, copy) ?: copy
+                    isRarFile(copy) -> unwrapRarFor(core, dir, copy) ?: copy
                     else -> unwrapZip(dir, copy) ?: copy
                 }
             }
@@ -489,6 +582,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
             ensureBiosForZip(context, rom, sysDir)
             awaitCheatPrefetch(startCheatPrefetch(sysDir, listOf(rom.name)))
         }
+        if (core == "pcsx_rearmed") ensurePsxBios(context, sysDir)
         meta.writeText(listOf(core, rom.absolutePath, "").joinToString("\n"))
         Log.i(TAG, "usb/local rom ready id=$gameId core=$core path=${rom.absolutePath} size=${rom.length()}")
         return RomResult.Ready(RomSpec(core, rom, sysDir, false))
@@ -559,6 +653,36 @@ const val NO_ROM_PLATFORM = "网页版游戏"
     }
 
     /**
+     * PS1 BIOS：classicgamezone 的 psx.7z 里是 scph5500/5501/5502.bin 三份，
+     * PCSX-ReARMed 从 system 目录按文件名查找。全局缓存一次，各游戏 system 目录复用。
+     */
+    private suspend fun ensurePsxBios(context: Context, sysDir: File) {
+        val names = listOf("scph5500.bin", "scph5501.bin", "scph5502.bin")
+        if (names.all { File(sysDir, it).let { f -> f.isFile && f.length() > 100_000 } }) return
+        val cache = File(context.filesDir, "bios/psx.7z")
+        if (!is7zFile(cache)) {
+            cache.parentFile?.mkdirs()
+            try {
+                HttpFetcher.downloadToFile(PSX_BIOS_URL, cache)
+            } catch (e: Exception) {
+                Log.w(TAG, "psx bios download failed: ${e.message}")
+                return
+            }
+        }
+        if (!is7zFile(cache)) {
+            cache.delete()
+            return
+        }
+        try {
+            extract7zAll(cache, sysDir).forEach {
+                Log.i(TAG, "psx bios ready: ${it.name} (${it.length()} bytes)")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "psx bios extract failed", e)
+        }
+    }
+
+    /**
      * 缓存里没有就竞速下载；返回全局缓存文件，全部源失败返回 null。
      *
      * **自愈**：只有真正是 ZIP 的缓存才算命中。镜像挂掉时可能回一页 HTML
@@ -592,7 +716,7 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         // 每次调用独立后缀，避免并发/残留的 .part 互相踩
         val token = java.util.UUID.randomUUID().toString().take(8)
         biosDir.listFiles()?.forEach {
-            if (it.name.startsWith("$bios.part")) runCatching { it.delete() }
+            if (it.name.startsWith("$bios.part")) it.delete()
         }
         val done = Channel<Pair<Int, Boolean>>(urls.size)
         val jobs = urls.mapIndexed { i, url ->
@@ -618,14 +742,17 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         val cache = File(biosDir, bios)
         if (winner < 0) {
             biosDir.listFiles()?.forEach {
-                if (it.name.startsWith("$bios.part")) runCatching { it.delete() }
+                if (it.name.startsWith("$bios.part")) it.delete()
             }
             return@coroutineScope null
         }
         val win = File(biosDir, "$bios.part.$winner.$token")
-        if (!win.renameTo(cache)) runCatching { win.copyTo(cache, overwrite = true) }
+        if (!win.renameTo(cache)) {
+            runCatching { win.copyTo(cache, overwrite = true) }
+                .onFailure { Log.w(TAG, "bios copy failed: ${it.message}") }
+        }
         biosDir.listFiles()?.forEach {
-            if (it.name.startsWith("$bios.part")) runCatching { it.delete() }
+            if (it.name.startsWith("$bios.part")) it.delete()
         }
         cache.takeIf { it.exists() && it.length() > 16 }
     }
@@ -717,46 +844,37 @@ const val NO_ROM_PLATFORM = "网页版游戏"
             .onFailure { return zipFile }
         if (!(head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte())) return zipFile
         try {
-            ZipArchiveInputStream(FileInputStream(zipFile), "GBK", true, false).use { zin ->
-                var innerName: String? = null
-                var innerEntrySeen = false
-                while (true) {
-                    val e = zin.nextEntry ?: break
+            openZip(zipFile).use { zf ->
+                var innerEntry: ZipEntry? = null
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
                     if (e.isDirectory || e.name.endsWith("/")) continue
                     val name = e.name.substringAfterLast('/')
                     if (name.isBlank() || name.startsWith(".") ||
                         name.startsWith("__MACOSX")) continue
                     val lower = name.lowercase()
                     if (lower.endsWith(".zip")) {
-                        if (innerEntrySeen) return zipFile   // 多个内层 zip：不动
-                        innerName = name
-                        innerEntrySeen = true
+                        if (innerEntry != null) return zipFile   // 多个内层 zip：不动
+                        innerEntry = e
                     } else if (!isDocEntry(lower)) {
                         return zipFile   // 有裸 rom 文件 = 正常整合包，绝不能动
                     }
                 }
-                val inner = innerName ?: return zipFile
-                val stem = inner.substringBeforeLast('.')
+                val inner = innerEntry ?: return zipFile
+                val innerName = inner.name.substringAfterLast('/')
+                val stem = innerName.substringBeforeLast('.')
                 // 内层必须是 ASCII 驱动名、且不是 BIOS 包
                 if (!stem.matches(Regex("[A-Za-z0-9][A-Za-z0-9._+-]*"))) return zipFile
                 if (stem.lowercase() in setOf("neogeo", "pgm")) return zipFile
-                val dest = File(dir, inner)
+                val dest = File(dir, innerName)
                 if (!dest.exists() || dest.length() <= 16) {
-                    // 第二遍流式解出内层
-                    ZipArchiveInputStream(FileInputStream(zipFile), "GBK", true, false).use { zin2 ->
-                        while (true) {
-                            val e = zin2.nextEntry ?: break
-                            if (e.isDirectory) continue
-                            if (e.name.substringAfterLast('/')
-                                    .equals(inner, ignoreCase = true)) {
-                                dest.outputStream().use { os -> zin2.copyTo(os, 64 * 1024) }
-                                break
-                            }
-                        }
+                    zf.getInputStream(inner).use { ins ->
+                        dest.outputStream().use { os -> ins.copyTo(os, 64 * 1024) }
                     }
                     if (!dest.exists() || dest.length() <= 16) return zipFile
                 }
-                Log.i(TAG, "fbneo nested zip unwrapped: ${zipFile.name} -> $inner")
+                Log.i(TAG, "fbneo nested zip unwrapped: ${zipFile.name} -> $innerName")
                 return dest
             }
         } catch (e: Throwable) {
@@ -764,6 +882,18 @@ const val NO_ROM_PLATFORM = "网页版游戏"
             return zipFile
         }
     }
+
+    /**
+     * 打开 zip：API 24+ 用 GBK 解码（站点/插件常见 GBK 文件名），API 23 回退默认字符集。
+     * 不用 commons-compress 的 ZipArchiveInputStream：1.28 在 Android 7.1.2 会调
+     * ZipEntry.getLastAccessTime() 抛 NoSuchMethodError，导致所有 zip 读取失败。
+     */
+    private fun openZip(file: File): ZipFile =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            ZipFile(file, Charset.forName("GBK"))
+        } else {
+            ZipFile(file)
+        }
 
     /** 纯文档/说明类条目（盗版套壳里常见 README），不算裸 rom */
     private fun isDocEntry(lowerName: String): Boolean =
@@ -903,8 +1033,9 @@ const val NO_ROM_PLATFORM = "网页版游戏"
     }
 
     /** PK 头则解 zip（取最大文件——站点 zip 里就一个 rom），否则原样使用。
-     *  站点 zip 文件名多为 GBK 编码，java.util.zip 会 MALFORMED，
-     *  改用 commons-compress 按 GBK 解码（带 UTF-8 标志的条目自动走 UTF-8）。 */
+     *  站点 zip 文件名多为 GBK 编码，用 java.util.zip.ZipFile 按 GBK 解码
+     *  （带 UTF-8 标志的条目自动走 UTF-8）；不用 commons-compress 流式读，
+     *  避免 1.28 在 Android 7.1.2 上触发 ZipEntry.getLastAccessTime 缺失。 */
     internal fun unwrapZip(dir: File, raw: File): File? {
         val head = ByteArray(4)
         FileInputStream(raw).use { if (it.read(head) < 4) return null }
@@ -915,15 +1046,18 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         var best: File? = null
         var bestSize = -1L
         try {
-            ZipArchiveInputStream(FileInputStream(raw), "GBK", true, false).use { zin ->
-                while (true) {
-                    val e = zin.nextEntry ?: break
+            openZip(raw).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
                     if (e.isDirectory || e.name.startsWith("__MACOSX") ||
                         e.name.endsWith("/")) continue
                     val name = e.name.substringAfterLast('/')
                     if (name.isBlank() || name.startsWith(".")) continue
                     val out = File(dir, "unzipped_$name")
-                    out.outputStream().use { os -> zin.copyTo(os, 64 * 1024) }
+                    zf.getInputStream(e).use { ins ->
+                        out.outputStream().use { os -> ins.copyTo(os, 64 * 1024) }
+                    }
                     if (out.length() > bestSize) {
                         best?.delete()
                         best = out
@@ -955,11 +1089,31 @@ const val NO_ROM_PLATFORM = "网页版游戏"
 
     /** 7z 魔数：'7' 'z' BC AF 27 1C */
     private fun is7zFile(f: File): Boolean {
+        if (!f.isFile || f.length() < 6) return false
         val h = ByteArray(6)
-        FileInputStream(f).use { if (it.read(h) < 6) return false }
-        return h[0] == '7'.code.toByte() && h[1] == 'z'.code.toByte() &&
-            h[2] == 0xBC.toByte() && h[3] == 0xAF.toByte() &&
-            h[4] == 0x27.toByte() && h[5] == 0x1C.toByte()
+        return try {
+            FileInputStream(f).use { if (it.read(h) < 6) return false }
+            h[0] == '7'.code.toByte() && h[1] == 'z'.code.toByte() &&
+                h[2] == 0xBC.toByte() && h[3] == 0xAF.toByte() &&
+                h[4] == 0x27.toByte() && h[5] == 0x1C.toByte()
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** RAR 魔数：Rar!\x1A\x07（RAR4 00 / RAR5 01） */
+    private fun isRarFile(f: File): Boolean {
+        if (!f.isFile || f.length() < 7) return false
+        val h = ByteArray(7)
+        return try {
+            FileInputStream(f).use { if (it.read(h) < 7) return false }
+            h[0] == 'R'.code.toByte() && h[1] == 'a'.code.toByte() &&
+                h[2] == 'r'.code.toByte() && h[3] == '!'.code.toByte() &&
+                h[4] == 0x1A.toByte() && h[5] == 0x07.toByte() &&
+                (h[6] == 0x00.toByte() || h[6] == 0x01.toByte())
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /**
@@ -967,36 +1121,23 @@ const val NO_ROM_PLATFORM = "网页版游戏"
      * commons-compress 自带 LZMA2 解码器，纯 LZMA 封装由 xz 兜底；
      * 加密或稀有编码器会抛异常，按加载失败处理。
      */
+    @Suppress("DEPRECATION")
     internal fun unwrap7z(dir: File, raw: File): File? {
         var best: File? = null
-        var bestSize = -1L
         try {
-            // 纯 Java 内存通道（SeekableByteChannel 需 API 24+，SFC 入口在更老的
-            // 系统上会失败降级，不影响其余平台）；站点 7z 仅 1~3MB，全量进内存可接受
-            val ch = org.apache.commons.compress.utils.SeekableInMemoryByteChannel(raw.readBytes())
-            SevenZFile(ch).use { zin ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val e = zin.nextEntry ?: break
-                    if (e.isDirectory) continue
-                    val name = e.name.substringAfterLast('/').substringAfterLast('\\')
-                    if (name.isBlank() || name.startsWith(".")) continue
-                    val out = File(dir, "unzipped_$name")
-                    out.outputStream().use { os ->
-                        while (true) {
-                            val n = zin.read(buf, 0, buf.size)
-                            if (n <= 0) break
-                            os.write(buf, 0, n)
-                        }
-                    }
-                    if (out.length() > bestSize) {
-                        best?.delete()
-                        best = out
-                        bestSize = out.length()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                // 文件通道按需读，不把整个 7z 读进 Java 堆
+                RandomAccessFile(raw, "r").use { raf ->
+                    SevenZFile(RandomAccessFileChannel(raf)).use { zin ->
+                        best = extract7z(zin, dir)
                     }
                 }
+            } else {
+                // API 23 没有 java.nio.channels.SeekableByteChannel；SevenZFile(File) 走
+                // desugar_jdk_libs_nio 回填的 Files.newByteChannel，同样按需读文件
+                SevenZFile(raw).use { zin -> best = extract7z(zin, dir) }
             }
-        } catch (e: Throwable) {   // API<24 上 SeekableByteChannel 抛的是 VerifyError（Error 系）
+        } catch (e: Throwable) {   // 低版本类装载问题可能是 VerifyError（Error 系）
             Log.w(TAG, "un7z failed", e)
             best?.delete()
             return null
@@ -1004,4 +1145,159 @@ const val NO_ROM_PLATFORM = "网页版游戏"
         raw.delete()
         return best?.takeIf { it.length() > 16 }
     }
+
+    /** PS 的 7z 壳：保留 cue/bin 等全部文件，优先返回 .cue（PCSX 靠 cue 找音轨） */
+    private fun unwrapPsx7z(dir: File, raw: File): File? {
+        val files = try {
+            extract7zAll(raw, dir)
+        } catch (e: Throwable) {
+            Log.w(TAG, "psx un7z failed", e)
+            return null
+        }
+        raw.delete()
+        return pickPsxFile(files)
+    }
+
+    private fun pickPsxFile(files: List<File>): File? {
+        if (files.isEmpty()) return null
+        val byExt = { ext: String -> files.filter { it.name.endsWith(ext, ignoreCase = true) }.maxByOrNull { it.length() } }
+        return byExt(".cue") ?: byExt(".pbp") ?: byExt(".chd") ?: byExt(".psx")
+            ?: byExt(".bin") ?: byExt(".img") ?: byExt(".iso") ?: files.maxByOrNull { it.length() }
+    }
+
+    private fun unwrap7zFor(core: String, dir: File, raw: File): File? =
+        if (core == "pcsx_rearmed") unwrapPsx7z(dir, raw) else unwrap7z(dir, raw)
+
+    /** RAR 壳（Romspedia 的 PS1 ROM 混用 .rar/.7z）：解出全部文件，PS 优先 .cue */
+    private fun unwrapRarFor(core: String, dir: File, raw: File): File? =
+        unwrapRarFor(core, dir, raw, 0)
+
+    private fun unwrapRarFor(core: String, dir: File, raw: File, depth: Int): File? {
+        if (depth > 3) return null
+        val files = try {
+            Junrar.extract(raw, dir)
+        } catch (e: Throwable) {
+            Log.w(TAG, "unrar failed", e)
+            return null
+        }
+        raw.delete()
+        if (files.isEmpty()) return null
+        // 有些包是"RAR 套 RAR"（外层只装一个内层压缩包），继续拆到真正的 ROM
+        val nested = files.filter { isRarFile(it) || is7zFile(it) || isZipFile(it) }
+            .maxByOrNull { it.length() }
+        if (nested != null) {
+            val res = when {
+                isRarFile(nested) -> unwrapRarFor(core, dir, nested, depth + 1)
+                is7zFile(nested) -> unwrap7zFor(core, dir, nested)
+                else -> unwrapZip(dir, nested)
+            }
+            if (res != null) return res
+        }
+        if (core != "pcsx_rearmed") return files.maxByOrNull { it.length() }
+        return pickPsxFile(files)
+    }
+
+    /** 从已打开的 7z 里逐个取文件，留最大者（调用方负责 close） */
+    private fun extract7z(zin: SevenZFile, dir: File): File? {
+        var best: File? = null
+        var bestSize = -1L
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val e = zin.nextEntry ?: break
+            if (e.isDirectory) continue
+            val name = e.name.substringAfterLast('/').substringAfterLast('\\')
+            if (name.isBlank() || name.startsWith(".")) continue
+            val out = File(dir, "unzipped_$name")
+            out.outputStream().use { os ->
+                while (true) {
+                    val n = zin.read(buf, 0, buf.size)
+                    if (n <= 0) break
+                    os.write(buf, 0, n)
+                }
+            }
+            if (out.length() > bestSize) {
+                best?.delete()
+                best = out
+                bestSize = out.length()
+            }
+        }
+        return best
+    }
+
+    /** 把 7z 里的全部文件按原名解到 dir（PS BIOS 用；调用方负责 close） */
+    @Suppress("DEPRECATION")
+    private fun extract7zAll(raw: File, dir: File): List<File> {
+        val out = ArrayList<File>()
+        val extract = { zin: SevenZFile ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val e = zin.nextEntry ?: break
+                if (e.isDirectory) continue
+                val name = e.name.substringAfterLast('/').substringAfterLast('\\')
+                if (name.isBlank() || name.startsWith(".")) continue
+                val f = File(dir, name)
+                f.outputStream().use { os ->
+                    while (true) {
+                        val n = zin.read(buf, 0, buf.size)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                    }
+                }
+                out += f
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            RandomAccessFile(raw, "r").use { raf ->
+                SevenZFile(RandomAccessFileChannel(raf)).use { extract(it) }
+            }
+        } else {
+            SevenZFile(raw).use { extract(it) }
+        }
+        return out
+    }
+
+    /** 基于 RandomAccessFile 的只读 SeekableByteChannel：7z 解包不整包进内存 */
+    private class RandomAccessFileChannel(private val raf: RandomAccessFile) : SeekableByteChannel {
+        private var open = true
+
+        override fun read(dst: ByteBuffer): Int {
+            if (!open) throw ClosedChannelException()
+            if (!dst.hasRemaining()) return 0
+            if (dst.hasArray()) {
+                val arr = dst.array()
+                val off = dst.arrayOffset() + dst.position()
+                val n = raf.read(arr, off, dst.remaining())
+                if (n > 0) dst.position(dst.position() + n)
+                return n
+            }
+            val tmp = ByteArray(minOf(dst.remaining(), 64 * 1024))
+            val n = raf.read(tmp)
+            if (n > 0) dst.put(tmp, 0, n)
+            return n
+        }
+
+        override fun write(src: ByteBuffer): Int = throw NonWritableChannelException()
+
+        override fun position(): Long = raf.filePointer
+
+        override fun position(newPosition: Long): SeekableByteChannel {
+            if (newPosition < 0) throw IllegalArgumentException("negative position")
+            raf.seek(newPosition)
+            return this
+        }
+
+        override fun size(): Long = raf.length()
+
+        override fun truncate(size: Long): SeekableByteChannel = throw NonWritableChannelException()
+
+        override fun isOpen(): Boolean = open
+
+        override fun close() {
+            if (open) {
+                open = false
+                raf.close()
+            }
+        }
+    }
+
 }

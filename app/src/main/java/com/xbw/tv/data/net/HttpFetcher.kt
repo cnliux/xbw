@@ -4,6 +4,8 @@ import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Cache
 import okhttp3.Call
@@ -18,9 +20,9 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 /**
  * 网络层：抓取 yikm.net 原始 HTML。
@@ -74,6 +76,15 @@ object HttpFetcher {
     private fun client(): OkHttpClient =
         client ?: throw IllegalStateException("HttpFetcher 未初始化，请在 Application 中调用 init()")
 
+    /** 清空 HTTP 磁盘缓存（设置页“清除游戏列表缓存”调用） */
+    fun clearCache() {
+        val c = client ?: return
+        try {
+            c.cache?.evictAll()
+        } catch (_: Throwable) {
+        }
+    }
+
     /**
      * 带 UA 与重试的 GET，返回文本。
      *
@@ -109,7 +120,7 @@ object HttpFetcher {
         )
     }
 
-    private fun execute(url: String, allowEmpty: Boolean = false): String {
+    private suspend fun execute(url: String, allowEmpty: Boolean = false): String {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", UA)
@@ -117,19 +128,57 @@ object HttpFetcher {
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("Referer", SiteConfig.BASE_URL + "/")
             .build()
-
-        client().newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw FetchException(resp.code, null, "HTTP ${resp.code} ${resp.message}")
-            }
-            val body = resp.body
-            if (body == null) throw FetchException(resp.code, null, "响应体为空")
-            // 站点 charset=utf-8；Jsoup 自己会处理 meta，这里直接 string()
-            val text = body.string()
-            if (text.isBlank() && !allowEmpty) throw FetchException(resp.code, null, "响应内容为空")
-            return text
-        }
+        return awaitText(request, allowEmpty)
     }
+
+    /** 可取消的文本请求：协程取消时 cancel OkHttp Call，不再等阻塞 execute 超时 */
+    private suspend fun awaitText(
+        request: Request,
+        allowEmpty: Boolean = false,
+        http: OkHttpClient = client()
+    ): String =
+        suspendCancellableCoroutine { cont ->
+            val call = http.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        try {
+                            if (!resp.isSuccessful) {
+                                throw FetchException(resp.code, null, "HTTP ${resp.code} ${resp.message}")
+                            }
+                            val body = resp.body
+                            val text = body.string()
+                            if (text.isBlank() && !allowEmpty) {
+                                throw FetchException(resp.code, null, "响应内容为空")
+                            }
+                            if (cont.isActive) cont.resume(text)
+                        } catch (e: Throwable) {
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+                    }
+                }
+            })
+        }
+
+    /** 可取消地等待响应头；协程取消时 cancel OkHttp Call，body 由调用方在 IO 线程读取 */
+    private suspend fun awaitResponse(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            })
+        }
 
     /**
      * 流式下载文件到本地（先写 .part 再由调用方改名），带重试。
@@ -157,18 +206,26 @@ object HttpFetcher {
                     .build()
                 val call = client().newCall(req)
                 call.timeout().timeout(timeoutSec, TimeUnit.SECONDS)
-                call.execute().use { resp ->
+                awaitResponse(call).use { resp ->
                     if (!resp.isSuccessful) return@use false
-                    val body = resp.body ?: return@use false
+                    val body = resp.body
                     body.byteStream().use { ins ->
-                        dest.outputStream().use { out -> ins.copyTo(out) }
+                        dest.outputStream().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
                     }
                     dest.isFile && dest.length() > 0
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                runCatching { dest.delete() }
+                dest.delete()
                 false
             }
         }
@@ -218,7 +275,7 @@ object HttpFetcher {
             )
         }
 
-    private fun downloadOnce(
+    private suspend fun downloadOnce(
         url: String, dest: File, referer: String?, headers: Map<String, String>,
         onProgress: ((Long, Long) -> Unit)?,
         timeoutMs: Long = 20_000L
@@ -238,12 +295,12 @@ object HttpFetcher {
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .build()
             .newCall(rb.build())
-        call.execute().use { resp ->
+        awaitResponse(call).use { resp ->
             if (resp.code == 416) return dest            // 本地已完整（Range 越界）
             if (!resp.isSuccessful && resp.code != 206) {
                 throw FetchException(resp.code, null, "HTTP ${resp.code} ${resp.message}")
             }
-            val body = resp.body ?: throw FetchException(resp.code, null, "响应体为空")
+            val body = resp.body
             // 206 的 body 只含剩余部分，总大小要从 Content-Range 的尾部取
             val total = when {
                 resp.code == 206 ->
@@ -259,6 +316,7 @@ object HttpFetcher {
                 java.io.FileOutputStream(dest, append).use { outs ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        coroutineContext.ensureActive()
                         val n = ins.read(buf)
                         if (n <= 0) break
                         outs.write(buf, 0, n)
@@ -276,7 +334,8 @@ object HttpFetcher {
     suspend fun fetchText(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        noCache: Boolean = false
+        noCache: Boolean = false,
+        readTimeoutSec: Long = 0
     ): String = withContext(Dispatchers.IO) {
         val rb = Request.Builder().url(url).header("User-Agent", UA)
         headers.forEach { (k, v) -> rb.header(k, v) }
@@ -286,10 +345,10 @@ object HttpFetcher {
             rb.cacheControl(CacheControl.FORCE_NETWORK)
             rb.header("Cache-Control", "no-cache")
         }
-        client().newCall(rb.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw FetchException(resp.code, null, "HTTP ${resp.code}")
-            resp.body?.string() ?: throw FetchException(resp.code, null, "响应体为空")
-        }
+        val http = if (readTimeoutSec > 0) {
+            client().newBuilder().readTimeout(readTimeoutSec, TimeUnit.SECONDS).build()
+        } else client()
+        awaitText(rb.build(), allowEmpty = true, http = http)
     }
 
     /**
@@ -299,7 +358,21 @@ object HttpFetcher {
     suspend fun fetchRedirectTarget(url: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url).header("User-Agent", UA)
             .header("Accept", "text/html").build()
-        client().newCall(req).execute().use { it.request.url.toString() }
+        suspendCancellableCoroutine { cont ->
+            val call = client().newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        if (cont.isActive) cont.resume(resp.request.url.toString())
+                    }
+                }
+            })
+        }
     }
 
     /**
@@ -321,7 +394,7 @@ object HttpFetcher {
                 .header("User-Agent", UA)
                 .header("Range", "bytes=0-0")
                 .build()
-            probe.newCall(req).execute().use { resp ->
+            awaitResponse(probe.newCall(req)).use { resp ->
                 if (!resp.isSuccessful) -1L
                 else resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
                     ?: resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1 }
@@ -333,9 +406,11 @@ object HttpFetcher {
         try {
             val req = Request.Builder().url(url).method("HEAD", null)
                 .header("User-Agent", UA).build()
-            probe.newCall(req).execute().use { resp ->
+            awaitResponse(probe.newCall(req)).use { resp ->
                 if (!resp.isSuccessful) -1L else resp.header("Content-Length")?.toLongOrNull() ?: -1L
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             -1L
         }

@@ -171,14 +171,14 @@ class GamelistPluginTest {
         assertTrue(a != PluginSource.deriveId("https://b/gamelist.xml"))
     }
 
-    /** 随包内置源：按分类自动编号（街机1/街机2/街机3、FC1/FC2），
+    /** 随包内置源：按分类自动编号（街机1/街机2/街机3、FC1/FC2、PS1），
      *  用户自建源 builtin 恒 false；老配置里残留 builtin:true 也能读回来 */
     @Test
     fun `builtin sources present, user sources not builtin`() {
         val builtins = PluginSource.builtinSources()
-        assertEquals(4, builtins.size)
+        assertEquals(5, builtins.size)
         assertTrue("内置源全部标记 builtin", builtins.all { it.builtin })
-        // 按分类编号：2 个街机、2 个 FC
+        // 按分类编号：2 个街机、2 个 FC、1 个 PS
         assertEquals(
             listOf("街机1", "街机2"),
             builtins.filter { it.platform == GameCategory.ARCADE.key }.map { it.title }
@@ -187,6 +187,13 @@ class GamelistPluginTest {
             listOf("FC1", "FC2"),
             builtins.filter { it.platform == GameCategory.FC.key }.map { it.title }
         )
+        assertEquals(
+            listOf("PS1"),
+            builtins.filter { it.platform == GameCategory.PS.key }.map { it.title }
+        )
+        val ps = builtins.first { it.platform == GameCategory.PS.key }
+        assertEquals(PluginSource.KIND_ROMSPEDIA, ps.kind)
+        assertEquals(PluginSource.ROMSPEDIA_PS_URL, ps.listUrl)
         val fc = builtins.first { it.listUrl == PluginSource.BUILTIN_FC_URL }
         assertEquals(GameCategory.FC.key, fc.platform)
         assertEquals("内置源 id 由 URL 派生，用户添加同 URL 会被去重",

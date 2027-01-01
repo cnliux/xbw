@@ -36,6 +36,7 @@ MEMORY.md
 server/
 
 # 本机临时分析产物
+.tmp/
 _cnliux/
 gl3.xml
 ips_hit.txt

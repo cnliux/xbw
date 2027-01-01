@@ -3,8 +3,7 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#FF000000">
+    android:layout_height="match_parent">
 
     <!-- 游戏画面：native 直接 lock/unlockAndPost，无 GL。
          可聚焦：工具条/金手指面板关闭时把焦点收回来，避免面板残留焦点 -->

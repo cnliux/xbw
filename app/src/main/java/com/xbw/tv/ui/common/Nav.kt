@@ -48,12 +48,16 @@ object Nav {
             }
             val cookie = PluginRepository.cookieFor(src)
             android.util.Log.i("Nav", "plugin id=${item.id} cookie=${cookie != null}")
-            // 下载候选地址（GBK 直链 → 通用直链 → down.php 网关）逐个试
-            val candidates = PluginRepository.romCandidates(src, item)
+            // 下载候选地址（GBK 直链 → 通用直链 → down.php 网关）逐个试；
+            // classicgamezone 等特殊源在 resolveRomCandidates 里懒解析游戏页
+            val candidates = PluginRepository.resolveRomCandidates(src, item)
             android.util.Log.i("Nav", "plugin id=${item.id} candidates=${candidates.size} first=${candidates.firstOrNull()}")
             if (candidates.isNotEmpty()) {
-                // FBNeo（街机）必须按 zip 原名落盘才能匹配 DRV_NAME，把原始文件名传下去
+                // FBNeo（街机）必须按 zip 原名落盘才能匹配 DRV_NAME，把原始文件名传下去；
+                // 列表页没有 rawPath 的源（classicgamezone）从解析出的直链取文件名
                 val romFileName = item.rawPath.substringAfterLast('/').takeIf { it.isNotBlank() }
+                    ?: candidates.firstOrNull()?.substringAfterLast('/')?.substringBefore('?')
+                        ?.takeIf { it.isNotBlank() }
                 // 运行核心**只用用户在编辑页给该源选的核心**（src.platform）。绝不看
                 // item.platformKey/文件扩展名：否则 FC 源里的 .zip/.7z ROM 会被当成
                 // 街机用 fbneo 跑——这正是"FC 游戏用了街机核心"的根因修法。

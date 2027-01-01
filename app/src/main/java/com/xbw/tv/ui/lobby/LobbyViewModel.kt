@@ -15,6 +15,7 @@ import com.xbw.tv.data.plugin.PluginRepository
 import com.xbw.tv.data.repo.GameRepository
 import com.xbw.tv.util.runSuspendCatching
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
 /**
@@ -86,6 +87,17 @@ class LobbyViewModel(
 
     init {
         reloadCategories()
+        viewModelScope.launch {
+            repo.pluginCoverUpdates.collect { update ->
+                val cur = currentCategory
+                if (cur is LobbyCategory.Plugin && cur.source.id == update.sourceId &&
+                    currentPage == update.page
+                ) {
+                    val st = _state.value as? State.Content ?: return@collect
+                    _state.value = st.copy(items = update.items)
+                }
+            }
+        }
     }
 
     /**
@@ -115,14 +127,18 @@ class LobbyViewModel(
             is LobbyCategory.Plugin -> repo.peekPluginCache(category.source.id, page)
         }
 
-    private suspend fun fetchFor(category: LobbyCategory, page: Int): GameRepository.LoadResult =
+    private suspend fun fetchFor(
+        category: LobbyCategory,
+        page: Int,
+        forceNetwork: Boolean = false
+    ): GameRepository.LoadResult =
         when (category) {
             is LobbyCategory.BuiltIn -> repo.fetchList(category.category, page, force = true)
-            is LobbyCategory.Plugin -> repo.fetchPlugin(category.source, page, force = true)
+            is LobbyCategory.Plugin -> repo.fetchPlugin(category.source, page, force = forceNetwork)
         }
 
-    /** 首次进入分类：缓存先行 + 后台刷新 */
-    fun enter(category: LobbyCategory, forceRefresh: Boolean = true) {
+    /** 首次进入分类：缓存先行 + 后台刷新；插件源默认吃内存/24h 磁盘缓存，forceNetwork 才重拉清单 */
+    fun enter(category: LobbyCategory, forceRefresh: Boolean = true, forceNetwork: Boolean = false) {
         val switched = currentCategory.key != category.key
         if (loadJob?.isActive == true && !switched && !forceRefresh) return
         if (switched) currentPage = 1   // 换分类从第 1 页开始
@@ -151,7 +167,7 @@ class LobbyViewModel(
             else State.Loading
 
             // 取消安全：切分类会 cancel 本 job，CancellationException 不能被当成加载失败
-            runSuspendCatching { fetchFor(category, target) }
+            runSuspendCatching { fetchFor(category, target, forceNetwork) }
                 .onSuccess { r ->
                     _state.value = State.Content(r.items, false, r.page, r.maxPage, r.warnings, r.fetchedAt)
                 }
@@ -191,10 +207,10 @@ class LobbyViewModel(
         val cat = currentCategory
         pageJob = viewModelScope.launch {
             // 1) 缓存先行：该页有缓存就先整页切换，避免翻页白屏
-            val cached = cachedFor(cat, target)
-            val hitCache = cached != null && cached.items.isNotEmpty()
+            val cached = cachedFor(cat, target)?.takeIf { it.items.isNotEmpty() }
+            val hitCache = cached != null
             currentPage = target   // 立刻记住目标页：加载中途退到游戏再回来也回这里
-            _state.value = if (hitCache && cached != null) {
+            _state.value = if (cached != null) {
                 State.Content(
                     cached.items, true, target,
                     cur.maxPage.coerceAtLeast(target), fetchedAt = cached.fetchedAt
@@ -204,7 +220,7 @@ class LobbyViewModel(
             }
 
             // 2) 联网抓该页并整页替换
-            runSuspendCatching { fetchFor(cat, target) }
+            runSuspendCatching { fetchFor(cat, target, forceNetwork = false) }
                 .onSuccess { r ->
                     _state.value = State.Content(r.items, false, r.page, r.maxPage, r.warnings, r.fetchedAt)
                 }
@@ -228,7 +244,7 @@ class LobbyViewModel(
         goToPage(cur.page + 1)
     }
 
-    fun refresh() = enter(currentCategory, forceRefresh = true)
+    fun refresh() = enter(currentCategory, forceRefresh = true, forceNetwork = true)
 
     /** 首页区块（顶部"最近在玩/热门"横向行） */
     fun loadHomeSections() {

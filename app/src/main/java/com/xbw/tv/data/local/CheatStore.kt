@@ -1,6 +1,7 @@
 package com.xbw.tv.data.local
 
 import android.content.Context
+import androidx.core.content.edit
 
 /**
  * 金手指的本地记忆（SharedPreferences）。
@@ -34,9 +35,9 @@ object CheatStore {
 
     fun saveEnabled(context: Context, gameId: String, raws: Set<String>) {
         if (gameId.isBlank()) return
-        val e = prefs(context).edit()
-        if (raws.isEmpty()) e.remove(KEY_ENABLED + gameId) else e.putStringSet(KEY_ENABLED + gameId, raws)
-        e.apply()
+        prefs(context).edit {
+            if (raws.isEmpty()) remove(KEY_ENABLED + gameId) else putStringSet(KEY_ENABLED + gameId, raws)
+        }
     }
 
     // ── FC：手动码 ───────────────────────────────────────────────────
@@ -51,16 +52,16 @@ object CheatStore {
         val list = manualCodes(context, gameId).toMutableList()
         if (list.any { it.equals(code, ignoreCase = true) }) return
         list.add(code)
-        prefs(context).edit().putString(KEY_MANUAL + gameId, list.joinToString("\n")).apply()
+        prefs(context).edit { putString(KEY_MANUAL + gameId, list.joinToString("\n")) }
     }
 
     fun removeManualCode(context: Context, gameId: String, code: String) {
         if (gameId.isBlank()) return
         val list = manualCodes(context, gameId).filterNot { it.equals(code, ignoreCase = true) }
-        val e = prefs(context).edit()
-        if (list.isEmpty()) e.remove(KEY_MANUAL + gameId)
-        else e.putString(KEY_MANUAL + gameId, list.joinToString("\n"))
-        e.apply()
+        prefs(context).edit {
+            if (list.isEmpty()) remove(KEY_MANUAL + gameId)
+            else putString(KEY_MANUAL + gameId, list.joinToString("\n"))
+        }
     }
 
     // ── 街机：选项下标 ───────────────────────────────────────────────
@@ -71,6 +72,6 @@ object CheatStore {
 
     fun saveArcadeIndex(context: Context, gameId: String, optionKey: String, index: Int) {
         if (gameId.isBlank()) return
-        prefs(context).edit().putInt(KEY_ARCADE + gameId + "|" + optionKey, index).apply()
+        prefs(context).edit { putInt(KEY_ARCADE + gameId + "|" + optionKey, index) }
     }
 }

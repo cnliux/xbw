@@ -25,7 +25,8 @@ import java.io.File
  *  - 扫出来的平台由扩展名推断（[platformOf]），进核心直接用 [CoreRouter.coreForPlatform]
  *    选的 libretro 核心，跟站内游戏一个入口；
  *  - 同目录的 gamelist.xml（EmuELEC/EmulationStation）优先提供 `<name>`/`<image>`/
- *    `<video>`/`<genre>`，没有清单或未命中的条目回退文件名。
+ *    `<video>`/`<genre>`，没有清单或未命中的条目回退文件名；
+ *  - 清单没写封面时，自动匹配同目录 `images/<rom名>.*` 或 `media/images/<rom名>.*`。
  *
  * 目录来源两层都试：StorageManager 的 removable+已挂载卷（API 24+ 能列出来），
  * 以及 /storage 下的挂载根目录（SD/部分盒子的 U盘不在 removable 列表里）。
@@ -57,6 +58,9 @@ object UsbScanner {
     )
 
     private data class VolumeInfo(val root: String, val mounted: Boolean)
+
+    /** 没有 gamelist.xml 时自动匹配的封面扩展名（EmuELEC 常见 images/ 与 media/images/） */
+    private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp")
 
     // 挂载卷没变就复用旧结果（插拔/换盘会换 signature 自动重扫）；目录内容增删
     // 不会反映进来，重启 App 或重新点进分类（force）时重新扫描。
@@ -115,7 +119,7 @@ object UsbScanner {
                     if (out.none { it.root == path }) out += VolumeInfo(path, true)
                 }
             }
-        }
+        }.onFailure { }
         return out
     }
 
@@ -152,6 +156,7 @@ object UsbScanner {
         if (!root.isDirectory || !root.canRead()) return emptyList()
         val out = ArrayList<GameItem>()
         val gamelist = HashMap<String, GamelistMeta>()
+        val coverIndex = HashMap<String, Map<String, File>>()
         val stack = ArrayDeque<Pair<File, Int>>()
         stack.addLast(root to 0)
         while (stack.isNotEmpty() && out.size < MAX_ENTRIES) {
@@ -173,11 +178,12 @@ object UsbScanner {
                         meta?.genre?.takeIf { it.isNotBlank() },
                         GameCategory.fromKey(platform).title
                     )
+                    val cover = meta?.image ?: autoCover(f, coverIndex)
                     out += GameItem(
                         id = "usb-" + java.util.UUID.nameUUIDFromBytes(f.absolutePath.toByteArray())
                             .toString().replace("-", "").take(12),
                         name = title,
-                        coverUrl = meta?.image?.toURI()?.toString(),
+                        coverUrl = cover?.toURI()?.toString(),
                         playUrl = "",
                         tags = tags,
                         source = GameItem.SOURCE_USB,
@@ -186,6 +192,35 @@ object UsbScanner {
                         localPath = f.absolutePath,
                     )
                 }
+            }
+        }
+        return out
+    }
+
+    /**
+     * 没有 gamelist.xml（或清单里没写 image）时，按 EmuELEC/EmulationStation 的
+     * 目录约定找同名封面：`<romdir>/images/<rom名>.png|jpg|jpeg|webp`，
+     * 以及 `<romdir>/media/images/<rom名>.*`。按目录建一次索引，避免每个 ROM
+     * 都 listFiles 一遍。
+     */
+    private fun autoCover(rom: File, index: MutableMap<String, Map<String, File>>): File? {
+        val parent = rom.parentFile ?: return null
+        val base = rom.name.substringBeforeLast('.').lowercase()
+        if (base.isEmpty()) return null
+        for (dir in listOf(File(parent, "images"), File(parent, "media/images"))) {
+            val map = index.getOrPut(dir.absolutePath) { imageIndex(dir) }
+            map[base]?.let { return it }
+        }
+        return null
+    }
+
+    private fun imageIndex(dir: File): Map<String, File> {
+        if (!dir.isDirectory) return emptyMap()
+        val out = HashMap<String, File>()
+        runCatching { dir.listFiles() }.getOrNull()?.forEach { f ->
+            if (f.isFile && f.extension.lowercase() in IMAGE_EXTS) {
+                val key = f.nameWithoutExtension.lowercase()
+                if (!out.containsKey(key)) out[key] = f
             }
         }
         return out

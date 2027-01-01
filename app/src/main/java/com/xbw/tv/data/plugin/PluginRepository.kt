@@ -2,14 +2,21 @@ package com.xbw.tv.data.plugin
 
 import android.content.Context
 import android.util.Log
+import androidx.core.content.edit
 import com.xbw.tv.data.model.GameItem
 import com.xbw.tv.data.model.GameCategory
 import com.xbw.tv.data.net.CdnPicker
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.data.usb.UsbScanner
 import com.xbw.tv.util.runSuspendCatching
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -17,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -50,8 +58,10 @@ object PluginRepository {
     private const val KEY_HIDDEN_BUILTINS = "plugin_builtin_hidden_v1"
     private const val CACHE_MS = 24 * 3600_000L
 
-    private val mutex = Mutex()
-    /** 并发容器：搜索会在**不持 [mutex]** 的情况下快照读取（加载协程持锁联网期间也要能读），
+    private val locks = ConcurrentHashMap<String, Mutex>()
+    private fun lockFor(id: String): Mutex = locks.computeIfAbsent(id) { Mutex() }
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** 并发容器：搜索会在**不持源锁**的情况下快照读取（加载协程持锁联网期间也要能读），
      *  普通 HashMap 并发读写会破坏内部结构。 */
     private val memCache = ConcurrentHashMap<String, List<GameItem>>()
 
@@ -68,6 +78,12 @@ object PluginRepository {
      *  `path=` 参数值，如 "nes"、"nes%2F01%B6%AF%D7%F7"，根目录是 ""）。
      *  保留原始字节不解码，拼 ROM 下载按钮 URL 时原样回填。 */
     private val resolvedXmlDir = ConcurrentHashMap<String, String>()
+
+    /** classicgamezone 游戏页 → ROM 直链（懒解析后缓存，避免每次进游戏都抓页面） */
+    private val cgzRomCache = ConcurrentHashMap<String, String>()
+
+    /** Romspedia 游戏页 → ROM 直链（懒解析后缓存） */
+    private val romspediaRomCache = ConcurrentHashMap<String, String>()
 
     // ---------- 源的管理 ----------
 
@@ -98,23 +114,26 @@ object PluginRepository {
     /** 把内置源记入隐藏集合（等价于用户删除） */
     private fun hideBuiltin(context: Context, id: String) {
         val hidden = hiddenBuiltins(context) + id
-        prefs(context).edit()
-            .putString(KEY_HIDDEN_BUILTINS, JSONArray(hidden.toList()).toString())
-            .apply()
+        prefs(context).edit {
+            putString(KEY_HIDDEN_BUILTINS, JSONArray(hidden.toList()).toString())
+        }
         memCache.remove(id)
     }
 
+    /** 条目 id 里的源 id（plug-<源id>-<短哈希>） */
+    private fun sourceIdOf(itemId: String): String =
+        itemId.removePrefix("plug-").substringBeforeLast('-')
+
     /** 按条目 id（plug-<源id>-…）反查所属源；找不到（源已删）返回 null */
     fun sourceById(context: Context, itemId: String): PluginSource? {
-        val fixed = itemId.removePrefix("plug-")
-        val srcId = fixed.substringBeforeLast('-')
+        val srcId = sourceIdOf(itemId)
         return sources(context).firstOrNull { it.id == srcId }
     }
 
     fun save(context: Context, list: List<PluginSource>) {
-        prefs(context).edit()
-            .putString(KEY_SOURCES, PluginSource.toJsonList(list.filter { !it.builtin }))
-            .apply()
+        prefs(context).edit {
+            putString(KEY_SOURCES, PluginSource.toJsonList(list.filter { !it.builtin }))
+        }
         memCache.keys.removeAll { id -> list.none { it.id == id } }
     }
 
@@ -150,20 +169,32 @@ object PluginRepository {
      *              只有联网失败时才回落到磁盘缓存兜底（离线仍能出列表）。
      */
     suspend fun load(context: Context, src: PluginSource, force: Boolean = false): List<GameItem> =
-        mutex.withLock {
+        lockFor(src.id).withLock {
             if (!force) memCache[src.id]?.let { return@withLock it } else memCache.remove(src.id)
             val app = context.applicationContext
-            val items = if (src.dirBootstrap) {
-                runSuspendCatching { loadDir(app, src) }.getOrElse {
-                    Log.w(TAG, "dir bootstrap ${src.id} failed: ${it.message}")
+            val items = if (src.kind == PluginSource.KIND_ROMSPEDIA) {
+                loadRomspedia(app, src, force)
+            } else if (src.kind == PluginSource.KIND_CGZ) {
+                loadCgz(app, src, force)
+            } else if (src.dirBootstrap) {
+                try {
+                    loadDir(app, src)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "dir bootstrap ${src.id} failed: ${e.message}")
                     loadDirFromCache(app, src)
                 }
             } else {
-                val xml = runSuspendCatching { readXml(app, src, force) }.getOrElse {
-                    Log.w(TAG, "fetch ${src.id} failed: ${it.message}")
+                val xml = try {
+                    readXml(app, src, force)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "fetch ${src.id} failed: ${e.message}")
                     readCache(app, src.listUrl)
                 }
-                parse(src, xml)
+                withContext(Dispatchers.Default) { parse(src, xml) }
             }
             if (items.isNotEmpty()) {
                 memCache[src.id] = items
@@ -182,7 +213,7 @@ object PluginRepository {
         val jar = jarFor(src.id)
         val root = src.effectiveListUrl.trimEnd('/') + "/"
         val rootHtml = AesChallenge.fetch(root, jar)
-        val rootEntries = DirectoryIndexParser.parse(rootHtml, root)
+        val rootEntries = withContext(Dispatchers.Default) { DirectoryIndexParser.parse(rootHtml, root) }
         Log.i(TAG, "dir ${src.id}: root html=${rootHtml.length}B parsed=${rootEntries.size} dirs=" +
             rootEntries.filter { it.isDir }.joinToString(",") { it.name })
         val resolved = if (src.dirMatch.isNotBlank()) {
@@ -195,7 +226,7 @@ object PluginRepository {
         } else src.baseDir
         val dirBase = resolved.trimEnd('/') + "/"
         val dirHtml = AesChallenge.fetch(dirBase, jar)
-        val dirEntries = DirectoryIndexParser.parse(dirHtml, dirBase)
+        val dirEntries = withContext(Dispatchers.Default) { DirectoryIndexParser.parse(dirHtml, dirBase) }
         val xmlEntry = dirEntries.firstOrNull {
             it.name.equals("gamelist.xml", ignoreCase = true) ||
                 it.url.endsWith("gamelist.xml", ignoreCase = true)
@@ -203,15 +234,19 @@ object PluginRepository {
         Log.i(TAG, "dir ${src.id}: base=$dirBase listing=${dirEntries.size} xml=${xmlEntry?.url}")
         val items: List<GameItem>
         if (xmlEntry != null) {
-            val xml = runSuspendCatching { AesChallenge.fetch(xmlEntry.url, jar) }.getOrElse {
-                Log.w(TAG, "gamelist fetch failed ${src.id}: ${it.message}")
+            val xml = try {
+                AesChallenge.fetch(xmlEntry.url, jar)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "gamelist fetch failed ${src.id}: ${e.message}")
                 readCache(context, src.listUrl)
             }
             if (xml.isBlank()) {
                 items = fileEntriesToItems(src, dirEntries, dirBase)
             } else {
                 writeCache(context, src.listUrl, xml)
-                items = parse(src, xml, dirBase)
+                items = withContext(Dispatchers.Default) { parse(src, xml, dirBase) }
             }
         } else {
             items = fileEntriesToItems(src, dirEntries, dirBase)
@@ -221,9 +256,351 @@ object PluginRepository {
     }
 
     /** 目录引导源的离线兜底：磁盘缓存里只有最终内容（XML），按它解析 */
-    private fun loadDirFromCache(context: Context, src: PluginSource): List<GameItem> {
+    private suspend fun loadDirFromCache(context: Context, src: PluginSource): List<GameItem> {
         val xml = readCache(context, src.listUrl)
-        return if (xml.isBlank()) emptyList() else parse(src, xml, src.baseDir)
+        return if (xml.isBlank()) emptyList() else withContext(Dispatchers.Default) { parse(src, xml, src.baseDir) }
+    }
+
+    // ---------- classicgamezone（PS 系列） ----------
+
+    data class CgzPage(
+        val items: List<GameItem>,
+        val page: Int,
+        val totalPages: Int,
+        val total: Int
+    )
+
+    /**
+     * classicgamezone 列表页：JSON-LD 的 CollectionPage.hasPart.ItemList 里带
+     * 每页 18 个 VideoGame（name/image/url/year/genre）。站点分页慢且偶发超时，
+     * 所以按页懒加载 + 每页独立磁盘缓存，大厅翻到哪页抓哪页。
+     */
+    suspend fun loadCgzPage(
+        context: Context,
+        src: PluginSource,
+        page: Int,
+        force: Boolean = false
+    ): CgzPage {
+        val pageUrl = if (page <= 1) src.listUrl else cgzPageUrl(src.listUrl, page)
+        if (!force) readCgzPageCache(context, pageUrl)?.let { return it }
+        Log.i(TAG, "cgz ${src.id}: fetching page=$page $pageUrl")
+        val html = fetchCgzPage(pageUrl)
+            ?: throw IllegalStateException("classicgamezone 第 $page 页抓取失败")
+        val parsed = parseCgzPage(src, html)
+        if (parsed.items.isEmpty()) throw IllegalStateException("classicgamezone 第 $page 页解析为空")
+        val result = CgzPage(
+            items = parsed.items,
+            page = page,
+            totalPages = parsed.totalPages.coerceAtLeast(page),
+            total = parsed.total
+        )
+        writeCgzPageCache(context, pageUrl, result)
+        Log.i(TAG, "cgz ${src.id}: page=$page html=${html.length}B items=${result.items.size} total=${result.total} pages=${result.totalPages}")
+        return result
+    }
+
+    /** 探活/兼容旧调用：只取第一页，避免一次抓 17 页把探活拖死 */
+    private suspend fun loadCgz(context: Context, src: PluginSource, force: Boolean): List<GameItem> =
+        loadCgzPage(context, src, 1, force).items
+
+    private suspend fun readCgzPageCache(context: Context, pageUrl: String): CgzPage? {
+        val f = cacheFile(context, pageUrl)
+        if (!f.isFile || System.currentTimeMillis() - f.lastModified() >= CACHE_MS) return null
+        val raw = withContext(Dispatchers.IO) { runCatching { f.readText() }.getOrNull() } ?: return null
+        if (raw.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("items") ?: return@runCatching null
+            val items = parseCgzItems(arr)
+            if (items.isEmpty()) return@runCatching null
+            CgzPage(
+                items = items,
+                page = obj.optInt("page", 1),
+                totalPages = obj.optInt("totalPages", 1).coerceAtLeast(1),
+                total = obj.optInt("total", 0)
+            )
+        }.getOrNull()
+    }
+
+    private suspend fun writeCgzPageCache(context: Context, pageUrl: String, page: CgzPage) {
+        val arr = JSONArray()
+        page.items.forEach { item ->
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("name", item.name)
+                put("coverUrl", item.coverUrl ?: "")
+                put("playUrl", item.playUrl)
+                put("tags", JSONArray(item.tags))
+                put("platformKey", item.platformKey)
+            })
+        }
+        val obj = JSONObject().apply {
+            put("page", page.page)
+            put("totalPages", page.totalPages)
+            put("total", page.total)
+            put("items", arr)
+        }
+        writeCache(context, pageUrl, obj.toString())
+    }
+
+    private fun parseCgzItems(arr: JSONArray): List<GameItem> =
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val url = o.optString("playUrl").trim()
+            if (url.isEmpty()) return@mapNotNull null
+            val tagsArr = o.optJSONArray("tags")
+            val tags = if (tagsArr != null) (0 until tagsArr.length()).map { tagsArr.optString(it) } else emptyList()
+            GameItem(
+                id = o.optString("id"),
+                name = o.optString("name"),
+                coverUrl = o.optString("coverUrl").takeIf { it.isNotBlank() },
+                playUrl = url,
+                tags = tags,
+                source = GameItem.SOURCE_PLUGIN,
+                platformKey = o.optString("platformKey"),
+            )
+        }
+
+    private suspend fun fetchCgzPage(url: String): String? {
+        repeat(3) { attempt ->
+            val res = runSuspendCatching {
+                HttpFetcher.fetchText(
+                    url,
+                    headers = mapOf(
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
+                        "Referer" to "https://classicgamezone.com/zh-cn/ps-games"
+                    ),
+                    readTimeoutSec = 45
+                )
+            }
+            val html = res.getOrNull()
+            if (!html.isNullOrBlank()) return html
+            Log.w(TAG, "cgz fetch failed ($url) attempt=$attempt: ${res.exceptionOrNull()?.message ?: "empty"}")
+            if (attempt < 2) kotlinx.coroutines.delay(1000L * (attempt + 1))
+        }
+        return null
+    }
+
+    private fun cgzPageUrl(base: String, page: Int): String =
+        base + (if (base.contains('?')) "&" else "?") + "page=$page"
+
+    private data class CgzParsed(
+        val items: List<GameItem>,
+        val total: Int,
+        val totalPages: Int
+    )
+
+    private fun parseCgzPage(src: PluginSource, html: String): CgzParsed {
+        val scripts = Regex(
+            """<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>""",
+            RegexOption.DOT_MATCHES_ALL
+        ).findAll(html)
+        for (m in scripts) {
+            val root = runCatching { JSONObject(m.groupValues[1].trim()) }.getOrNull() ?: continue
+            val list = root.optJSONObject("hasPart")?.optJSONArray("itemListElement") ?: continue
+            val total = root.optJSONObject("mainEntity")?.optInt("numberOfGames", 0) ?: 0
+            val items = ArrayList<GameItem>()
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i)?.optJSONObject("item") ?: continue
+                val url = item.optString("url").trim()
+                if (url.isEmpty()) continue
+                val name = item.optString("name").trim().ifEmpty { url.substringAfterLast('/') }
+                val image = item.optString("image").trim().takeIf { it.isNotEmpty() }
+                val year = item.optString("datePublished").trim()
+                val genre = item.optString("genre").trim()
+                val tags = buildList {
+                    add(src.category.title.substringBefore(" /").trim())
+                    if (genre.isNotEmpty()) add(genre)
+                    if (year.isNotEmpty()) add(year)
+                }
+                items += GameItem(
+                    id = src.idPrefix + uuid12(url),
+                    name = name,
+                    coverUrl = image,
+                    playUrl = url,
+                    tags = tags,
+                    source = GameItem.SOURCE_PLUGIN,
+                    rawPath = "",
+                    rawCover = "",
+                    platformKey = src.platform,
+                )
+            }
+            if (items.isNotEmpty()) {
+                val totalPages = Regex("""totalPages\\?"\s*:\s*(\d+)""")
+                    .find(html)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""gamesPerPage\\?"\s*:\s*(\d+)""")
+                        .find(html)?.groupValues?.get(1)?.toIntOrNull()
+                        ?.let { if (total > 0) (total + it - 1) / it else 1 }
+                    ?: if (total > 0) (total + items.size - 1) / items.size else 1
+                return CgzParsed(items, total, totalPages.coerceAtLeast(1))
+            }
+        }
+        return CgzParsed(emptyList(), 0, 1)
+    }
+
+    // ---------- Romspedia（PS 系列） ----------
+
+    /**
+     * Romspedia PS1 列表：每页 50 条，共 7 页（336 款）。页面是静态 HTML，
+     * 卡片里直接有标题/封面/详情页链接；并发抓 8 页后按 URL 去重（第 8 页会重复第 7 页）。
+     */
+    private suspend fun loadRomspedia(context: Context, src: PluginSource, force: Boolean): List<GameItem> {
+        if (!force) readRomspediaCache(context, src)?.let { return it }
+        Log.i(TAG, "romspedia ${src.id}: fetching ${src.listUrl}")
+        val pages = (1..8).chunked(4).flatMap { chunk ->
+            coroutineScope {
+                chunk.map { page ->
+                    async(Dispatchers.IO) {
+                        val url = if (page == 1) src.listUrl else "${src.listUrl.trimEnd('/')}/page/$page"
+                        val html = fetchRomspediaPage(url) ?: return@async emptyList()
+                        parseRomspediaPage(src, html)
+                    }
+                }.awaitAll()
+            }
+        }
+        val all = LinkedHashMap<String, GameItem>()
+        pages.flatten().forEach { all.putIfAbsent(it.playUrl, it) }
+        val result = all.values.toList()
+        if (result.isEmpty()) throw IllegalStateException("romspedia 列表解析为空")
+        writeRomspediaCache(context, src, result)
+        Log.i(TAG, "romspedia ${src.id}: items=${result.size}")
+        return result
+    }
+
+    private suspend fun readRomspediaCache(context: Context, src: PluginSource): List<GameItem>? {
+        val f = cacheFile(context, src.listUrl)
+        if (!f.isFile || System.currentTimeMillis() - f.lastModified() >= CACHE_MS) return null
+        val raw = withContext(Dispatchers.IO) { runCatching { f.readText() }.getOrNull() } ?: return null
+        if (raw.isBlank()) return null
+        return runCatching { parseCgzItems(JSONArray(raw)) }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private suspend fun writeRomspediaCache(context: Context, src: PluginSource, items: List<GameItem>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(itemToJson(it)) }
+        writeCache(context, src.listUrl, arr.toString())
+    }
+
+    private fun itemToJson(item: GameItem): JSONObject = JSONObject().apply {
+        put("id", item.id)
+        put("name", item.name)
+        put("coverUrl", item.coverUrl ?: "")
+        put("playUrl", item.playUrl)
+        put("tags", JSONArray(item.tags))
+        put("platformKey", item.platformKey)
+    }
+
+    private suspend fun fetchRomspediaPage(url: String): String? {
+        repeat(2) { attempt ->
+            val res = runSuspendCatching {
+                HttpFetcher.fetchText(
+                    url,
+                    headers = mapOf(
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
+                        "Referer" to "https://www.romspedia.com/"
+                    ),
+                    readTimeoutSec = 30
+                )
+            }
+            val html = res.getOrNull()
+            if (!html.isNullOrBlank()) return html
+            Log.w(TAG, "romspedia fetch failed ($url) attempt=$attempt: ${res.exceptionOrNull()?.message ?: "empty"}")
+            if (attempt == 0) kotlinx.coroutines.delay(800)
+        }
+        return null
+    }
+
+    private fun parseRomspediaPage(src: PluginSource, html: String): List<GameItem> {
+        val clean = html.replace(Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL), "")
+        val blocks = clean.split(Regex("""<div class="single-rom">""")).drop(1)
+        val out = ArrayList<GameItem>()
+        for (b in blocks) {
+            val href = Regex("""href="(/roms/playstation-1/[^"]+)"""").find(b)?.groupValues?.get(1) ?: continue
+            val name = Regex("""<h2 class="roms-title">(.*?)</h2>""", RegexOption.DOT_MATCHES_ALL)
+                .find(b)?.groupValues?.get(1)?.let { unescapeHtml(it).trim() } ?: continue
+            val img = Regex("""<img[^>]+src="([^"]+)"""").find(b)?.groupValues?.get(1)?.trim()
+            val url = "https://www.romspedia.com$href"
+            val tags = buildList {
+                add(src.category.title.substringBefore(" /").trim())
+                Regex("""<a href="/games/[^"]+"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL).findAll(b).forEach { m ->
+                    val t = unescapeHtml(m.groupValues[1]).trim()
+                    if (t.isNotEmpty()) add(t)
+                }
+            }
+            out += GameItem(
+                id = src.idPrefix + uuid12(url),
+                name = name,
+                coverUrl = img,
+                playUrl = url,
+                tags = tags,
+                source = GameItem.SOURCE_PLUGIN,
+                rawPath = "",
+                rawCover = "",
+                platformKey = src.platform,
+            )
+        }
+        return out
+    }
+
+    private fun unescapeHtml(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+
+    /**
+     * 解析条目真正的 ROM 直链。classicgamezone 列表页不带 romUrl，游戏页的
+     * Next.js flight 数据里才有；Romspedia 的直链在下载页里。都懒解析并缓存。
+     */
+    suspend fun resolveRomCandidates(src: PluginSource, item: GameItem): List<String> {
+        if (src.kind == PluginSource.KIND_ROMSPEDIA) {
+            val rom = romspediaRomUrl(item.playUrl) ?: return emptyList()
+            return listOf(rom)
+        }
+        if (src.kind != PluginSource.KIND_CGZ) return romCandidates(src, item)
+        val rom = cgzRomUrl(item.playUrl) ?: return emptyList()
+        return listOf(rom)
+    }
+
+    private suspend fun romspediaRomUrl(gamePageUrl: String): String? {
+        romspediaRomCache[gamePageUrl]?.let { return it }
+        val dlPage = gamePageUrl.trimEnd('/') + "/download?speed=fast"
+        val html = fetchRomspediaPage(dlPage) ?: return null
+        val m = Regex("""https://downloads\.romspedia\.com/[^"'\s<]+""").find(html) ?: return null
+        val url = unescapeHtml(m.value).trim()
+        if (url.isEmpty()) return null
+        romspediaRomCache[gamePageUrl] = url
+        return url
+    }
+
+    private suspend fun cgzRomUrl(pageUrl: String): String? {
+        cgzRomCache[pageUrl]?.let { return it }
+        val html = fetchCgzPage(pageUrl) ?: return null
+        val i = html.indexOf("romUrl")
+        if (i < 0) return null
+        val colon = html.indexOf(':', i)
+        if (colon < 0) return null
+        var j = colon + 1
+        while (j < html.length && (html[j] == '\\' || html[j] == ' ' || html[j] == '"')) j++
+        val start = j
+        while (j < html.length && html[j] != '"' && html[j] != '\\') j++
+        val raw = html.substring(start, j).trim().replace("\\/", "/")
+        if (raw.isEmpty()) return null
+        val abs = if (raw.startsWith("http://") || raw.startsWith("https://")) raw
+        else if (raw.startsWith("/")) "https://classicgamezone.com$raw"
+        else "https://classicgamezone.com/$raw"
+        // 站点把 /games/roms/ps/ 映射到独立 CDN；其余路径留在主站
+        val mapped = if (abs.startsWith("https://classicgamezone.com/games/roms/ps/")) {
+            "https://roms.classicgamezone.com/ps/" +
+                abs.removePrefix("https://classicgamezone.com/games/roms/ps/")
+        } else abs
+        cgzRomCache[pageUrl] = mapped
+        return mapped
     }
 
     /** 把目录索引里的**文件行**直接变成条目（纯目录站、或没有 gamelist.xml 时） */
@@ -259,18 +636,25 @@ object PluginRepository {
     suspend fun loadAll(context: Context): List<GameItem> =
         loadMany(context, sources(context))
 
-    /** 指定一批源的所有条目合并去重（大厅分类 / 搜索用） */
+    /** 指定一批源的所有条目合并去重（大厅分类 / 搜索用）；限并发 3，避免慢源串行拖住 */
     suspend fun loadMany(context: Context, list: List<PluginSource>): List<GameItem> {
         if (list.isEmpty()) return emptyList()
+        val app = context.applicationContext
         val all = mutableListOf<GameItem>()
         val seen = HashSet<String>()
-        for (src in list) {
-            val items = runSuspendCatching { load(context, src) }.getOrElse {
-                Log.w(TAG, "source ${src.id} skipped: ${it.message}")
-                emptyList()
+        val results = list.chunked(3).flatMap { chunk ->
+            coroutineScope {
+                chunk.map { src ->
+                    async(Dispatchers.IO) {
+                        runSuspendCatching { load(app, src) }.getOrElse {
+                            Log.w(TAG, "source ${src.id} skipped: ${it.message}")
+                            emptyList()
+                        }
+                    }
+                }.awaitAll()
             }
-            items.forEach { if (seen.add(it.id)) all += it }
         }
+        results.forEach { items -> items.forEach { if (seen.add(it.id)) all += it } }
         return all
     }
 
@@ -293,11 +677,13 @@ object PluginRepository {
         out
     }
 
-    /** 磁盘缓存里的源条目（与 [readCache] 同一份文件）；没有/损坏返回空 */
+    /** 磁盘缓存里的源条目（与 [readCache] 同一份文件）；解析后回填 memCache，避免每次搜索重读 */
     private fun readCachedItems(context: Context, src: PluginSource): List<GameItem> {
         val f = cacheFile(context, src.listUrl)
         if (!f.isFile || f.length() == 0L) return emptyList()
-        return runCatching { parse(src, f.readText(), src.baseDir) }.getOrDefault(emptyList())
+        val items = runCatching { parse(src, f.readText(), src.baseDir) }.getOrDefault(emptyList())
+        if (items.isNotEmpty()) memCache[src.id] = items
+        return items
     }
 
     /**
@@ -306,16 +692,25 @@ object PluginRepository {
      */
     suspend fun warmSources(context: Context): Boolean {
         val app = context.applicationContext
-        var loaded = 0
-        var failed = 0
-        for (src in sources(app)) {
-            if (memCache.containsKey(src.id)) continue
-            val f = cacheFile(app, src.listUrl)
-            if (f.isFile && f.length() > 0L) continue
-            runSuspendCatching { load(app, src) }
-                .onSuccess { loaded++ }
-                .onFailure { failed++; Log.w(TAG, "warm ${src.id} failed: ${it.message}") }
+        val pending = sources(app).filter { src ->
+            !memCache.containsKey(src.id) &&
+                cacheFile(app, src.listUrl).let { !it.isFile || it.length() == 0L }
         }
+        val results = pending.chunked(3).flatMap { chunk ->
+            coroutineScope {
+                chunk.map { src ->
+                    async(Dispatchers.IO) {
+                        runSuspendCatching { load(app, src) }.also { r ->
+                            if (r.isFailure) {
+                                Log.w(TAG, "warm ${src.id} failed: ${r.exceptionOrNull()?.message}")
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+        val loaded = results.count { it.isSuccess }
+        val failed = results.count { it.isFailure }
         Log.i(TAG, "warmSources: loaded=$loaded failed=$failed")
         return loaded > 0
     }
@@ -449,6 +844,7 @@ object PluginRepository {
      * 解完存在会话级 jar 里，同一个源的所有资源请求复用。
      */
     suspend fun cookieFor(src: PluginSource): String? {
+        if (src.kind == PluginSource.KIND_CGZ) return null
         val jar = jarFor(src.id)
         jar[AesChallenge.COOKIE]?.let { return it }
         runSuspendCatching {
@@ -480,9 +876,11 @@ object PluginRepository {
             jar = cookieJars[src.id]
         }
         val destForAttempt = dest
-        runSuspendCatching {
+        try {
             HttpFetcher.downloadToFile(url, destForAttempt, headers = cookieHeader(jar))
-        }.getOrElse { _ ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             // 可能 cookie 过期/被换：重新解一次再试，再不行就把原错误抛出去
             jar?.clear()
             cookieJars.remove(src.id)
@@ -525,6 +923,29 @@ object PluginRepository {
     private fun coverDir(context: Context, srcId: String): File =
         File(context.applicationContext.cacheDir, "plugins-covers/$srcId").apply { mkdirs() }
 
+    /** 只挂已经落盘的封面（不联网），用于列表先出、封面后台补 */
+    fun cachedCovers(context: Context, items: List<GameItem>): List<GameItem> {
+        if (items.isEmpty()) return items
+        val app = context.applicationContext
+        val byId = sources(app).associateBy { it.id }
+        return items.map { item ->
+            val src = byId[sourceIdOf(item.id)] ?: return@map item
+            val url = coverCandidateUrl(src, item) ?: return@map item
+            val dest = File(coverDir(app, src.id), PluginSource.deriveId(url) + ".img")
+            if (dest.isFile && dest.length() > 100) item.copy(coverUrl = dest.absolutePath) else item
+        }
+    }
+
+    /** 后台预取封面，完成后回调最新列表；不阻塞列表首屏 */
+    fun prefetchCoversAsync(
+        context: Context,
+        items: List<GameItem>,
+        onDone: (List<GameItem>) -> Unit
+    ): Job = prefetchScope.launch {
+        val updated = runCatching { prefetchCovers(context, items) }.getOrElse { items }
+        onDone(updated)
+    }
+
     /**
      * 把一页条目的封面预取到本地，返回 coverUrl=本地路径 的副本。
      *
@@ -540,14 +961,15 @@ object PluginRepository {
         if (items.isEmpty()) return items
         val app = context.applicationContext
         val result = items.toMutableList()
-        // 每个源先确认 cookie（一次），再并发下这源的封面
+        // 每个源先确认 cookie（一次），再并发下这源的封面；源列表只解析一次
+        val byId = sources(app).associateBy { it.id }
         val grouped = items.mapIndexedNotNull { idx, item ->
-            sourceById(app, item.id)?.let { src -> Triple(idx, item, src) }
+            byId[sourceIdOf(item.id)]?.let { src -> Triple(idx, item, src) }
         }.groupBy { it.third }
         for ((src, group) in grouped) {
             val srcId = src.id
             val jar = jarFor(srcId)
-            if (jar[AesChallenge.COOKIE] == null) runSuspendCatching {
+            if (src.kind != PluginSource.KIND_CGZ && jar[AesChallenge.COOKIE] == null) runSuspendCatching {
                 AesChallenge.fetch(src.effectiveListUrl, jar)
             }.onFailure { Log.w(TAG, "cover cookie solve failed $srcId: ${it.message}") }
             val cookie = jar[AesChallenge.COOKIE]
@@ -770,9 +1192,23 @@ object PluginRepository {
         Log.i(TAG, "source ${src.id} marked as phpDir site")
     }
 
-    private fun readCache(context: Context, url: String): String {
+    private suspend fun readCache(context: Context, url: String): String = withContext(Dispatchers.IO) {
         val f = cacheFile(context, url)
-        return if (f.isFile) f.readText() else ""
+        if (f.isFile) f.readText() else ""
+    }
+
+    /** 清掉第三方源的列表/封面缓存与内存态（设置页“清除游戏列表缓存”调用） */
+    fun clearCache(context: Context) {
+        val app = context.applicationContext
+        prefetchScope.coroutineContext.cancelChildren()
+        memCache.clear()
+        resolvedDirs.clear()
+        resolvedXmlDir.clear()
+        cgzRomCache.clear()
+        romspediaRomCache.clear()
+        cookieJars.clear()
+        File(app.cacheDir, "plugins").deleteRecursively()
+        File(app.cacheDir, "plugins-covers").deleteRecursively()
     }
 
     private suspend fun writeCache(context: Context, url: String, xml: String) {

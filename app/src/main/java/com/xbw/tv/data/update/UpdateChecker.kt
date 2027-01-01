@@ -9,6 +9,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
 import com.xbw.tv.BuildConfig
 import com.xbw.tv.R
@@ -185,15 +186,49 @@ object UpdateChecker {
         }.getOrNull()
         if (api != null) return api
 
-        val tag = runSuspendCatching {
+        val direct = runSuspendCatching {
             // 不带 Accept 头，让 OkHttp 跟完 302，最终 URL 形如 .../releases/tag/v0.0.1
             val finalUrl = HttpFetcher.fetchRedirectTarget(
                 "https://github.com/$OWNER/$REPO/releases/latest"
             )
-            Regex("/releases/tag/([^/?#]+)$").find(finalUrl)?.groupValues?.get(1)
-        }.getOrNull() ?: return null
+            tagFromRedirect(finalUrl)
+        }.getOrNull()
+        val tag = direct ?: fetchLatestTagViaMirrors()?.also {
+            Log.i(TAG, "latest release tag resolved via mirror: $it")
+        } ?: return null
         return Latest(tag, versionOf(tag), "", 0L, null)
     }
+
+    /** 镜像兜底：并发请求各镜像的 releases/latest，谁先返回合法 tag 用谁 */
+    private suspend fun fetchLatestTagViaMirrors(): String? = coroutineScope {
+        val mirrors = CdnPicker.ranked().filter { it.isNotEmpty() }
+        if (mirrors.isEmpty()) return@coroutineScope null
+        val alive = Channel<String>(Channel.UNLIMITED)
+        val jobs = mirrors.map { prefix ->
+            launch(Dispatchers.IO) {
+                val tag = withTimeoutOrNull(10_000L) {
+                    runSuspendCatching {
+                        val finalUrl = HttpFetcher.fetchRedirectTarget(latestPageUrl(prefix))
+                        tagFromRedirect(finalUrl)
+                    }.getOrNull()
+                }
+                if (!tag.isNullOrBlank()) alive.send(tag)
+            }
+        }
+        val tag = withTimeoutOrNull(12_000L) { alive.receive() }
+        jobs.forEach { it.cancel() }
+        alive.close()
+        tag
+    }
+
+    /** 镜像前缀 + GitHub latest 页地址（空前缀 = 直连） */
+    internal fun latestPageUrl(prefix: String): String =
+        if (prefix.isEmpty()) "https://github.com/$OWNER/$REPO/releases/latest"
+        else prefix + "https://github.com/$OWNER/$REPO/releases/latest"
+
+    /** 从最终 URL 里抠出 release tag（.../releases/tag/v0.0.23） */
+    internal fun tagFromRedirect(finalUrl: String): String? =
+        Regex("/releases/tag/([^/?#]+)$").find(finalUrl)?.groupValues?.get(1)
 
     /**
      * 版本号 → 可比较的整数，必须与 app/build.gradle 的派生算法一致：
@@ -307,9 +342,13 @@ object UpdateChecker {
                                 val pct = if (total > 0) (done * 100 / total).toInt() else -1
                                 binding.updateProgress.isIndeterminate = pct < 0
                                 if (pct >= 0) binding.updateProgress.progress = pct
-                                binding.updateStatus.text = activity.getString(
-                                    R.string.update_downloading_from_fmt, src.name
-                                ) + if (pct >= 0) " $pct%" else ""
+                                binding.updateStatus.text = if (pct >= 0) {
+                                    activity.getString(
+                                        R.string.update_downloading_progress_fmt, src.name, pct
+                                    )
+                                } else {
+                                    activity.getString(R.string.update_downloading_from_fmt, src.name)
+                                }
                             }
                         }
                     )
@@ -400,12 +439,13 @@ object UpdateChecker {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             Toast.makeText(activity, R.string.update_need_permission, Toast.LENGTH_LONG).show()
-            runCatching {
+            try {
                 activity.startActivity(
                     Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                        .setData(Uri.parse("package:${activity.packageName}"))
+                        .setData("package:${activity.packageName}".toUri())
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
+            } catch (_: Throwable) {
             }
             return
         }

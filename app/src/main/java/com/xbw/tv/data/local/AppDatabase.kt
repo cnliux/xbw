@@ -95,8 +95,8 @@ abstract class AppDatabase : RoomDatabase() {
                     "xbw.db"
                 )
                     .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
-                    // 数据都是可再生的缓存/偏好，无迁移路径时升级直接重建最稳
-                    .fallbackToDestructiveMigration()
+                    // 只在降级时重建；升级缺迁移必须显式补 Migration，避免误清收藏/最近/按键映射
+                    .fallbackToDestructiveMigrationOnDowngrade(true)
                     .build()
                     .also { INSTANCE = it }
             }

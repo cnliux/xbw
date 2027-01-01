@@ -42,6 +42,7 @@ class PluginEditActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         b.rvPlatform.layoutManager =
             androidx.recyclerview.widget.LinearLayoutManager(this, RecyclerView.HORIZONTAL, false)
+        b.rvPlatform.setHasFixedSize(true)
         b.rvPlatform.adapter = platformAdapter
         b.btnCancel.setOnClickListener { finish() }
         b.btnSave.setOnClickListener { save() }

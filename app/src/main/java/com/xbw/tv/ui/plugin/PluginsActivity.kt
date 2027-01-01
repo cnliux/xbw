@@ -71,6 +71,7 @@ class PluginsActivity : androidx.appcompat.app.AppCompatActivity() {
         )
         list.adapter = adapter
         list.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this)
+        list.setHasFixedSize(true)
         findViewById<android.view.View>(com.xbw.tv.R.id.btn_add_plugin).setOnClickListener {
             startActivity(PluginEditActivity.intent(this, null))
         }

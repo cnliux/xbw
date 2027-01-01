@@ -2,8 +2,7 @@
 <!-- 视频类"游戏"页：黑底全屏 VideoView，顶层盖 loading / 标题 / 错误提示 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@android:color/black">
+    android:layout_height="match_parent">
 
     <VideoView
         android:id="@+id/video"

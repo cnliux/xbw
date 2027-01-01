@@ -1,0 +1,35 @@
+// libretro PCSX-ReARMed 核心（PlayStation/PS1）—— 独立原生库模块。
+// 产物 libpcsx_rearmed.so 打进 APK；app 层 dlopen 后调用 retro_* 导出。
+plugins {
+    id 'com.android.library'
+}
+
+android {
+    namespace 'com.xbw.tv.core.pcsx_rearmed'
+    compileSdk 37
+
+    defaultConfig {
+        minSdk 23
+        ndk {
+            abiFilters rootProject.ext.appAbis
+        }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=none'
+            }
+        }
+    }
+
+    ndkVersion '27.2.12479018'
+
+    externalNativeBuild {
+        cmake {
+            path 'CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging = false }
+    }
+}

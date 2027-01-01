@@ -1,15 +1,23 @@
 package com.xbw.tv.ui.lobby
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -51,6 +59,26 @@ class LobbyActivity : AppCompatActivity() {
     private var firstResume = true
     /** 权限回调里已经 forceRefresh 过，紧跟的 onResume 不再重复刷 */
     private var skipNextResumeRefresh = false
+    /** Android 11+ 跳去“所有文件访问权限”设置页后，回来时检查并重扫 U盘 */
+    private var pendingUsbPermissionRequest = false
+    private var usbReceiverRegistered = false
+
+    /** U盘热插拔：当前正停在 U盘分类时自动重扫；其它分类下次进入时按卷签名自动重扫 */
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val mounted = action == Intent.ACTION_MEDIA_MOUNTED
+            val current = (viewModel.currentCategory as? LobbyCategory.BuiltIn)?.category
+            if (current == GameCategory.USB) {
+                pendingFocusPosition = 0
+                viewModel.enter(LobbyCategory.BuiltIn(GameCategory.USB), forceRefresh = true)
+                Nav.toast(
+                    this@LobbyActivity,
+                    getString(if (mounted) R.string.usb_mounted else R.string.usb_removed)
+                )
+            }
+        }
+    }
 
     private companion object {
         const val PERM_REQUEST_USB = 1001
@@ -95,9 +123,34 @@ class LobbyActivity : AppCompatActivity() {
         }
     }
 
-    /** Android 6~9：扫 U盘需要读写外部存储权限，授权后立刻重扫当前分类 */
+    /**
+     * U盘访问授权：
+     *  - Android 6~9：运行时读写权限，授权回调里立刻重扫；
+     *  - Android 10：requestLegacyExternalStorage 已保留旧式路径访问，无需额外授权；
+     *  - Android 11+：分区存储下必须“所有文件访问权限”（MANAGE_EXTERNAL_STORAGE），
+     *    跳到系统设置页授权，回到页面时在 onResume 里检查并重扫。
+     */
     private fun ensureUsbAccess() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Environment.isExternalStorageManager()) return
+            pendingUsbPermissionRequest = true
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                "package:$packageName".toUri()
+            )
+            val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            try {
+                startActivity(appIntent)
+            } catch (e: Exception) {
+                runCatching { startActivity(fallback) }.onFailure {
+                    pendingUsbPermissionRequest = false
+                    Nav.toast(this, getString(R.string.usb_all_files_unavailable))
+                    return
+                }
+            }
+            Nav.toast(this, getString(R.string.usb_all_files_hint))
+            return
+        }
         val perm = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             android.Manifest.permission.WRITE_EXTERNAL_STORAGE
         } else {
@@ -181,6 +234,7 @@ class LobbyActivity : AppCompatActivity() {
         }
         binding.rvCategories.apply {
             layoutManager = LinearLayoutManager(this@LobbyActivity, LinearLayoutManager.HORIZONTAL, false)
+            setHasFixedSize(true)
             adapter = chipAdapter
             // 横向列表焦点进出不要抢跑：保留焦点恢复默认行为
             descendantFocusability = android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS
@@ -195,6 +249,7 @@ class LobbyActivity : AppCompatActivity() {
         )
         binding.rvGames.apply {
             adapter = cardAdapter
+            setHasFixedSize(true)
             // 禁用增删/移动动画：DefaultItemAnimator 的 move 动画与 TvFocusAnimator
             // 的 bringChildToFront 冲突，会在动画结束回收时报
             // "Scrapped or attached views may not be recycled" 直接崩（实机复现）
@@ -352,7 +407,7 @@ class LobbyActivity : AppCompatActivity() {
             return
         }
         binding.pagerRow.visibility = View.VISIBLE
-        binding.pagerLabel.text = getString(R.string.lobby_page_fmt, state.page, state.maxPage) + " ▾"
+        binding.pagerLabel.text = getString(R.string.lobby_page_fmt_arrow, state.page, state.maxPage)
         binding.btnPrevPage.isEnabled = state.page > 1
         binding.btnNextPage.isEnabled = state.page < state.maxPage
     }
@@ -370,11 +425,49 @@ class LobbyActivity : AppCompatActivity() {
             .show()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!usbReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_MEDIA_MOUNTED)
+                addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+                addAction(Intent.ACTION_MEDIA_EJECT)
+                addAction(Intent.ACTION_MEDIA_REMOVED)
+                addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+                addDataScheme("file")
+            }
+            runCatching {
+                ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                usbReceiverRegistered = true
+            }.onFailure { Log.w("Lobby", "register usb receiver failed", it) }
+        }
+    }
+
+    override fun onStop() {
+        if (usbReceiverRegistered) {
+            runCatching { unregisterReceiver(usbReceiver) }.onFailure { }
+            usbReceiverRegistered = false
+        }
+        super.onStop()
+    }
+
     /** 从游戏页返回时强制后台刷新（方案 3.4：缓存只是加速，回到大厅看最新） */
     override fun onResume() {
         super.onResume()
         // 从「第三方游戏源」编辑/删除返回时也会走到这里：重新装配芯片（新源出现/旧源消失）
         viewModel.reloadCategories()
+        if (pendingUsbPermissionRequest) {
+            pendingUsbPermissionRequest = false
+            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                Environment.isExternalStorageManager()
+            val onUsb = (viewModel.currentCategory as? LobbyCategory.BuiltIn)?.category == GameCategory.USB
+            if (granted && onUsb) {
+                pendingFocusPosition = 0
+                viewModel.enter(LobbyCategory.BuiltIn(GameCategory.USB), forceRefresh = true)
+                return
+            }
+            if (!granted) Nav.toast(this, getString(R.string.usb_all_files_denied))
+        }
         if (firstResume) {
             firstResume = false
             return   // onCreate 刚 enter 过，启动即强刷会重复联网

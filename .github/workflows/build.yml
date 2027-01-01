@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # vendor/ 是独立 git 仓库、被 .gitignore 排除，checkout 后没有核心源码。
-      # 按本地锁定的 commit 从上游精确还原；缓存命中时跳过 6 次 clone。
+      # 按本地锁定的 commit 从上游精确还原；缓存命中时跳过 7 次 clone。
       - name: Cache vendor cores
         id: vendor-cache
         uses: actions/cache@v4
@@ -53,6 +53,9 @@ jobs:
           git init -q vendor/Genesis-Plus-GX && git -C vendor/Genesis-Plus-GX remote add origin https://github.com/libretro/Genesis-Plus-GX.git
           git -C vendor/Genesis-Plus-GX fetch -q --depth=1 origin c2838c7dc4236fc2fe94e5dbd08b41486067918e
           git -C vendor/Genesis-Plus-GX checkout -q FETCH_HEAD
+          git init -q vendor/pcsx_rearmed && git -C vendor/pcsx_rearmed remote add origin https://github.com/libretro/pcsx_rearmed.git
+          git -C vendor/pcsx_rearmed fetch -q --depth=1 origin e18c57469424764a191275868fa292da5899cb42
+          git -C vendor/pcsx_rearmed checkout -q FETCH_HEAD
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -104,9 +107,9 @@ jobs:
         id: ver
         if: github.event_name != 'pull_request'
         env:
-          # 本地基线：本地构建/已安装版本可能高于 GitHub 最新 Release（例如本地已到 0.0.21，
+          # 本地基线：本地构建/已安装版本可能高于 GitHub 最新 Release（例如本地已到 0.0.22，
           # 线上最新还是 0.0.18）。新 Release 必须高于这个基线，否则 App 内更新检查不会认。
-          BASE_VERSION: "0.0.21"
+          BASE_VERSION: "0.0.22"
         run: |
           LATEST=$(curl -fsSL -H 'Accept: application/vnd.github+json' \
                     -H "Authorization: Bearer ${{ github.token }}" \

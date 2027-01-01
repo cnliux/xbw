@@ -2,6 +2,7 @@ package com.xbw.tv.input
 
 import android.content.Context
 import android.view.KeyEvent
+import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -266,10 +267,10 @@ object KeySettings {
     fun setPhysical(keyCode: Int, button: GameButton?) {
         val store = requirePrefs()
         if (button == null) physical.remove(keyCode) else physical[keyCode] = button
-        store.edit().apply {
+        store.edit {
             if (button == null) remove(PHYS_PREFIX + keyCode)
             else putString(PHYS_PREFIX + keyCode, button.id)
-        }.apply()
+        }
         _version.value++
     }
 
@@ -278,14 +279,14 @@ object KeySettings {
         val p = checkPlayer(player)
         val raw = button?.id ?: CLEAR
         playerPhysical[p][keyCode] = raw
-        requirePrefs().edit().putString(playerPhysPrefix(p) + keyCode, raw).apply()
+        requirePrefs().edit { putString(playerPhysPrefix(p) + keyCode, raw) }
         _version.value++
     }
 
     fun setLogical(button: GameButton, web: GameButton.WebKey) {
         val raw = serialize(web)
         logical[button] = web
-        requirePrefs().edit().putString(LOG_PREFIX + button.id, raw).apply()
+        requirePrefs().edit { putString(LOG_PREFIX + button.id, raw) }
         _version.value++
     }
 
@@ -293,7 +294,7 @@ object KeySettings {
         val p = checkPlayer(player)
         val raw = serialize(web)
         playerLogical[p][button] = raw
-        requirePrefs().edit().putString(playerLogPrefix(p) + button.id, raw).apply()
+        requirePrefs().edit { putString(playerLogPrefix(p) + button.id, raw) }
         _version.value++
     }
 
@@ -303,11 +304,11 @@ object KeySettings {
         val store = requirePrefs()
         val physPrefix = playerPhysPrefix(p)
         val logPrefix = playerLogPrefix(p)
-        store.edit().apply {
+        store.edit {
             store.all.keys
                 .filter { it.startsWith(physPrefix) || it.startsWith(logPrefix) }
                 .forEach { remove(it) }
-        }.apply()
+        }
         playerPhysical[p].clear()
         playerLogical[p].clear()
         _version.value++
@@ -330,13 +331,13 @@ object KeySettings {
 
         val dstPhysPrefix = playerPhysPrefix(dst)
         val dstLogPrefix = playerLogPrefix(dst)
-        store.edit().apply {
+        store.edit {
             store.all.keys
                 .filter { it.startsWith(dstPhysPrefix) || it.startsWith(dstLogPrefix) }
                 .forEach { remove(it) }
             for ((keyCode, raw) in phys) putString(dstPhysPrefix + keyCode, raw)
             for ((btn, raw) in log) putString(dstLogPrefix + btn.id, raw)
-        }.apply()
+        }
 
         playerPhysical[dst].clear()
         playerPhysical[dst].putAll(phys)
@@ -347,13 +348,13 @@ object KeySettings {
 
     fun setMenuHotkey(keyCode: Int) {
         menuHotkey = keyCode
-        requirePrefs().edit().putInt(KEY_MENU_HOTKEY, keyCode).apply()
+        requirePrefs().edit { putInt(KEY_MENU_HOTKEY, keyCode) }
         _version.value++
     }
 
     /** 恢复出厂映射：全局与 1P~4P 独立设置一起清空 */
     fun resetAll() {
-        pref?.edit()?.clear()?.apply()
+        pref?.edit { clear() }
         physical.clear()
         physical.putAll(DEFAULT_PHYSICAL)
         logical.clear()

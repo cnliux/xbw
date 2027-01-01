@@ -92,7 +92,7 @@ class RetroCore {
         return loaded
     }
 
-    /** [baseW, baseH, fps×100, sampleRate]（loadCore 成功后有效） */
+    /** [baseW, baseH, fps×100, sampleRate, aspect×1000]（loadCore 成功后有效） */
     fun avInfo(): IntArray = nativeAvInfo()
 
     /** 建流式 AudioTrack 并交给 native 线程写（WRITE_BLOCKING 做帧限速背压）。

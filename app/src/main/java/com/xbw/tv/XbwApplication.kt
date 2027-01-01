@@ -3,14 +3,16 @@ package com.xbw.tv
 import android.app.Application
 import android.os.Build
 import com.xbw.tv.data.local.AppDatabase
+import com.xbw.tv.data.net.CdnPicker
 import com.xbw.tv.data.net.HttpFetcher
 import com.xbw.tv.input.KeySettings
 
 /**
- * 应用入口。启动时做三件一次性初始化：
+ * 应用入口。启动时做一次性初始化：
  *   1. HttpFetcher（OkHttp，含磁盘缓存目录）
- *   2. KeySettings（按键映射：同步加载，游戏页 onKeyDown 要热路径读）
- *   3. AppDatabase（Room）
+ *   2. CdnPicker（读取上次镜像测速结果，24h 内不重复探源）
+ *   3. KeySettings（按键映射：同步加载，游戏页 onKeyDown 要热路径读）
+ *   4. AppDatabase（Room）
  *
  * 注意：这里**不预取任何游戏数据**——数据只在进入大厅/搜索页时按需抓取，
  * 保证"不内置数据、实时抓取"。
@@ -22,6 +24,7 @@ class XbwApplication : Application() {
         if (!isMainProcess()) return
 
         HttpFetcher.init(cacheDir)
+        CdnPicker.init(this)
         KeySettings.init(this)
         AppDatabase.get(this)
     }

@@ -6,11 +6,14 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.xbw.tv.R
 import com.xbw.tv.XbwApplication
+import com.xbw.tv.core.RomProvider
 import com.xbw.tv.data.local.AppDatabase
+import com.xbw.tv.data.settings.DisplaySettings
 import com.xbw.tv.data.update.UpdateChecker
 import com.xbw.tv.data.update.UpdatePrompt
 import com.xbw.tv.data.update.UpdateSettings
@@ -52,6 +55,16 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.rowGamepad.setOnClickListener { gamepads.refresh(); refreshGamepad() }
         binding.rowHotkey.setOnClickListener { startHotkeyCapture() }
+        binding.rowAspect.setOnClickListener { showAspectPicker() }
+        binding.rowAutoSave.setOnClickListener {
+            DisplaySettings.setAutoSaveOnExit(this, !DisplaySettings.autoSaveOnExit(this))
+            refreshGameplayRows()
+        }
+        binding.rowAutoLoad.setOnClickListener {
+            DisplaySettings.setAutoLoadOnStart(this, !DisplaySettings.autoLoadOnStart(this))
+            refreshGameplayRows()
+        }
+        binding.rowClearRomCache.setOnClickListener { confirmClearRomCache() }
         binding.rowMapping.setOnClickListener {
             startActivity(Intent(this, KeyMappingActivity::class.java))
         }
@@ -105,6 +118,77 @@ class SettingsActivity : AppCompatActivity() {
         refreshGamepad()
         refreshCounters()
         refreshUpdateRows()
+        refreshGameplayRows()
+        refreshRomCacheSize()
+    }
+
+    private fun refreshGameplayRows() {
+        binding.valAspect.text = getString(aspectLabelRes(DisplaySettings.aspectMode(this)))
+        binding.valAutoSave.setText(
+            if (DisplaySettings.autoSaveOnExit(this)) R.string.settings_auto_update_on
+            else R.string.settings_auto_update_off
+        )
+        binding.valAutoLoad.setText(
+            if (DisplaySettings.autoLoadOnStart(this)) R.string.settings_auto_update_on
+            else R.string.settings_auto_update_off
+        )
+    }
+
+    private fun aspectLabelRes(mode: String): Int = when (mode) {
+        DisplaySettings.MODE_4_3 -> R.string.aspect_4_3
+        DisplaySettings.MODE_16_9 -> R.string.aspect_16_9
+        DisplaySettings.MODE_PIXEL -> R.string.aspect_pixel
+        else -> R.string.aspect_auto
+    }
+
+    private fun showAspectPicker() {
+        val modes = DisplaySettings.MODES
+        val labels = modes.map { getString(aspectLabelRes(it)) }.toTypedArray()
+        val current = modes.indexOf(DisplaySettings.aspectMode(this)).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.aspect_picker_title)
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                DisplaySettings.setAspectMode(this, modes[which])
+                refreshGameplayRows()
+                dialog.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmClearRomCache() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_clear_rom_cache)
+            .setMessage(R.string.toast_rom_cache_clear_confirm)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                lifecycleScope.launch {
+                    val freed = RomProvider.clearRomCache(applicationContext)
+                    val suffix = if (freed > 0) "（${freed / 1024} KB）" else ""
+                    Nav.toast(
+                        this@SettingsActivity,
+                        getString(R.string.toast_rom_cache_cleared) + suffix
+                    )
+                    refreshRomCacheSize()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun refreshRomCacheSize() {
+        lifecycleScope.launch {
+            val bytes = RomProvider.romCacheBytes(applicationContext)
+            binding.valRomCache.text = formatBytes(bytes)
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes >= 1024L * 1024 * 1024 ->
+            String.format(java.util.Locale.US, "%.1f GB", bytes / (1024.0 * 1024 * 1024))
+        bytes >= 1024L * 1024 ->
+            String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
+        bytes >= 1024L -> "${bytes / 1024} KB"
+        else -> "$bytes B"
     }
 
     /** 升级开关状态 + 当前版本号（版本号来自 BuildConfig，CI 用 -PappVersion 注入） */
@@ -140,8 +224,8 @@ class SettingsActivity : AppCompatActivity() {
     private fun refreshCounters() {
         lifecycleScope.launch {
             val (games, recents) = XbwApplication.repository(application).cacheStats()
-            binding.valCacheCount.text = "$games 条"
-            binding.valRecentCount.text = "$recents 款"
+            binding.valCacheCount.text = getString(R.string.settings_cache_count_fmt, games)
+            binding.valRecentCount.text = getString(R.string.settings_recent_count_fmt, recents)
         }
     }
 
@@ -153,7 +237,7 @@ class SettingsActivity : AppCompatActivity() {
         capturingHotkey = true
         hotkeyArmedAt = SystemClock.uptimeMillis() + 280
         binding.hotkeyCaptureHint.visibility = View.VISIBLE
-        binding.hotkeyCaptureHint.text = "请按下菜单键（USB 手柄/键盘两种模式均可，BACK 取消）"
+        binding.hotkeyCaptureHint.text = getString(R.string.settings_hotkey_capture_hint)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
