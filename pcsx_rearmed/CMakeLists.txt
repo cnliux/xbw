@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.22.1)
 project(pcsx_rearmed C ASM)
 
 set(ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/pcsx_rearmed)
+# 上游 include/revision.h 是 .gitignore 里的生成文件，CI 浅克隆拿不到；
+# 在构建目录生成一份，保证 misc.c 的 #include "revision.h" 始终可解析。
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/revision.h "#define REV \"GIT-xbw\"\n")
 set(CORE_DIR ${ROOT_DIR}/libpcsxcore)
 set(SPU_DIR ${ROOT_DIR}/plugins/dfsound)
 set(GPU_DIR ${ROOT_DIR}/plugins/gpulib)
@@ -105,6 +108,7 @@ set(PCSX_ASM
 add_library(pcsx_rearmed SHARED ${PCSX_SOURCES} ${PCSX_ASM})
 
 target_include_directories(pcsx_rearmed PRIVATE
+  ${CMAKE_CURRENT_BINARY_DIR}
   ${ROOT_DIR}/include
   ${DEPS_DIR}/crypto
   ${LCHDR}/include
